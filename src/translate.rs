@@ -43,10 +43,26 @@ pub fn validate_unique_chat_tool_names(tools: &[Value]) -> Result<(), String> {
 }
 
 /// Convert a Responses API request + prior history into a Chat Completions request.
+// The binary calls [`to_chat_request_with_upstream`] directly; this wrapper
+// stays for integration tests and other callers without upstream context, so
+// it appears unused in the bin target.
+#[allow(dead_code)]
 pub fn to_chat_request(
     req: &ResponsesRequest,
     history: Vec<ChatMessage>,
     sessions: &SessionStore,
+) -> ChatRequest {
+    to_chat_request_with_upstream(req, history, sessions, None)
+}
+
+/// Like [`to_chat_request`], but provider-aware: the upstream host lets
+/// request-shaping quirks adapt to what the target API actually accepts
+/// (e.g. Mistral rejects the GLM `thinking` switch).
+pub fn to_chat_request_with_upstream(
+    req: &ResponsesRequest,
+    history: Vec<ChatMessage>,
+    sessions: &SessionStore,
+    upstream_host: Option<&str>,
 ) -> ChatRequest {
     let mut messages = history;
 
@@ -57,9 +73,8 @@ pub fn to_chat_request(
     }
 
     // History can contain poison blank messages from an earlier turn. Remove
-    // them before deciding whether an existing system prompt suppresses the
-    // current request's instructions. Keep the newest one as a fallback in
-    // case the complete history and input contain nothing else.
+    // them before merging the current request's system instructions. Keep the
+    // newest one as a fallback if history and input contain nothing else.
     let mut latest_contentless_fallback = messages
         .iter()
         .rev()
@@ -73,21 +88,20 @@ pub fn to_chat_request(
         .as_ref()
         .filter(|text| !text.trim().is_empty())
         .or_else(|| req.system.as_ref().filter(|text| !text.trim().is_empty()));
-    if let Some(system) = system_text {
-        if messages.is_empty() || messages[0].role != "system" {
-            messages.insert(
-                0,
-                ChatMessage {
-                    role: "system".into(),
-                    content: Some(Value::String(system.clone())),
-                    reasoning_content: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
-                },
-            );
-        }
-    }
+
+    let request_has_system = system_text.is_some();
+
+    // Providers that gate on it (DeepSeek) require `reasoning_content` to be
+    // *present* on replayed assistant turns whenever the request is in thinking
+    // mode. Omitting the field — which is what happens when the model emitted no
+    // reasoning for that turn — fails upstream with
+    // `400 the reasoning_content in the thinking mode must be passed back`.
+    // An empty string satisfies the check.
+    let thinking_mode = req
+        .reasoning
+        .as_ref()
+        .and_then(|reasoning| reasoning.effort.as_deref())
+        .is_some_and(|effort| !effort.eq_ignore_ascii_case("none"));
 
     // Append new input, mapping Responses API roles to Chat Completions roles.
     match &req.input {
@@ -211,7 +225,13 @@ pub fn to_chat_request(
                     };
                     // Fallback: try turn-level fingerprint if call_id lookup missed
                     if msg.reasoning_content.is_none() {
-                        msg.reasoning_content = sessions.get_turn_reasoning(&messages, &msg);
+                        msg.reasoning_content =
+                            request_turn_reasoning(sessions, &messages, &msg, system_text);
+                    }
+                    // Thinking-mode providers reject a replayed tool-call turn that
+                    // omits reasoning_content entirely; an empty string is accepted.
+                    if msg.reasoning_content.is_none() && thinking_mode {
+                        msg.reasoning_content = Some(String::new());
                     }
                     messages.push(msg);
                 } else {
@@ -253,7 +273,13 @@ pub fn to_chat_request(
                             // DeepSeek that require reasoning_content to be passed back).
                             if msg.role == "assistant" {
                                 msg.reasoning_content =
-                                    sessions.get_turn_reasoning(&messages, &msg);
+                                    request_turn_reasoning(sessions, &messages, &msg, system_text);
+                                // Same requirement as tool-call turns: thinking-mode
+                                // providers want the field present even when that turn
+                                // produced no reasoning text.
+                                if msg.reasoning_content.is_none() && thinking_mode {
+                                    msg.reasoning_content = Some(String::new());
+                                }
                             }
                             // System/developer messages from input items must go to the
                             // front of the array. Codex sometimes interleaves them between
@@ -262,7 +288,15 @@ pub fn to_chat_request(
                             // Chat Completions API.
                             if msg.role == "system" {
                                 if !messages.is_empty() && messages[0].role == "system" {
-                                    messages[0] = msg; // replace existing system prompt
+                                    if request_has_system {
+                                        // Input developer/system messages belong to the
+                                        // conversation, independently of the request's base prompt.
+                                        merge_system_message(&mut messages[0], msg);
+                                    } else {
+                                        // Keep historical relay behavior for callers that did not
+                                        // provide request-level instructions/system.
+                                        messages[0] = msg;
+                                    }
                                 } else {
                                     messages.insert(0, msg);
                                 }
@@ -277,6 +311,13 @@ pub fn to_chat_request(
         }
     }
 
+    // Persist only conversation input. The base prompt is request-scoped,
+    // whereas input developer/system rules must survive previous_response_id.
+    // Older sessions lack this separation: preserve their system content
+    // conservatively rather than guessing which instructions can be discarded.
+    let retained_messages = messages.clone();
+    prepend_request_instructions(&mut messages, system_text);
+
     drop_contentless_messages(&mut messages);
     if messages.is_empty() {
         messages.push(latest_contentless_fallback.unwrap_or_else(|| ChatMessage {
@@ -289,19 +330,47 @@ pub fn to_chat_request(
         }));
     }
 
+    // Quirk mistral_reasoning_content: Mistral's Chat Completions schema
+    // rejects `reasoning_content` on assistant messages with 422
+    // `extra_forbidden` (verified live), and offers no accepted equivalent
+    // field, so historical reasoning can be neither retained nor transformed
+    // on the wire. Omit it from the outgoing request only: the session store
+    // (retained_messages above) keeps the reasoning untouched, other
+    // providers keep the replayed reasoning_content they expect, and
+    // Mistral-hosted models re-derive their thinking fresh each turn, so
+    // continuity does not depend on the replay.
+    if crate::quirks::quirk_enabled("mistral_reasoning_content")
+        && crate::quirks::is_mistral_host(upstream_host)
+    {
+        let stripped = messages
+            .iter_mut()
+            .filter(|message| message.role == "assistant")
+            .filter_map(|message| message.reasoning_content.take())
+            .count();
+        if stripped > 0 {
+            tracing::debug!("quirk mistral_reasoning_content fired: stripped reasoning_content from {stripped} assistant history message(s)");
+        }
+    }
+
     let mapped_model = map_model_name(&req.model);
     // GLM/Zhipu only emits reasoning_content when `thinking` is explicitly
     // enabled; its default auto-thinking is suppressed by heavy agent system
     // prompts (e.g. Codex). Other providers (DeepSeek/Kimi) think by default and
     // must not receive this field, so it stays GLM-gated to preserve their
-    // request shape. See GitHub issue #26 and the quirk registry in quirks.rs.
+    // request shape. Mistral additionally rejects the top-level `thinking`
+    // field outright (422 extra_forbidden); its hosted GLM emits reasoning by
+    // default as structured `thinking` content blocks, so the quirk never
+    // shapes Mistral requests — reasoning still flows, via the SSE parser.
+    // See GitHub issue #26 and the quirk registry in quirks.rs.
     let enable_glm_thinking = crate::quirks::quirk_enabled("glm_thinking")
+        && !crate::quirks::is_mistral_host(upstream_host)
         && (crate::quirks::is_glm_like_model(&req.model)
             || crate::quirks::is_glm_like_model(&mapped_model));
 
     ChatRequest {
         model: mapped_model,
         messages,
+        retained_messages,
         tools: convert_tools(&req.tools),
         temperature: req.temperature,
         max_tokens: req.max_output_tokens,
@@ -326,7 +395,7 @@ pub fn to_chat_request(
 /// Map model names via `CODEX_RELAY_MODEL_MAP` env var.
 /// Format: `source-model:target-model,source2:target2`
 /// Example: `CODEX_RELAY_MODEL_MAP="gpt-5.4:deepseek-v4-pro,gpt-5.5:deepseek-v4-pro"`
-fn map_model_name(name: &str) -> String {
+pub(crate) fn map_model_name(name: &str) -> String {
     if let Ok(map_str) = std::env::var("CODEX_RELAY_MODEL_MAP") {
         for pair in map_str.split(',') {
             let mut parts = pair.splitn(2, ':');
@@ -413,7 +482,11 @@ pub fn custom_tool_map(tools: &[Value]) -> CustomToolMap {
 
 fn custom_tool_entry(tool: &Value, denied: &HashSet<String>) -> Option<(String, CustomToolName)> {
     let tool_type = tool.get("type").and_then(Value::as_str)?;
-    let name = tool.get("name").and_then(Value::as_str)?;
+    let name = if tool_type == "function" {
+        declared_function_name(tool)?
+    } else {
+        tool.get("name").and_then(Value::as_str)?
+    };
     if denied.contains(name) {
         return None;
     }
@@ -513,26 +586,89 @@ fn complete_message_tool_arguments(message: &mut ChatMessage) {
     }
 }
 
-fn declared_function_name(tool: &Value) -> Option<&str> {
-    tool.get("name").and_then(Value::as_str).or_else(|| {
-        tool.get("function")
-            .and_then(|function| function.get("name"))
-            .and_then(Value::as_str)
-    })
+pub(crate) fn declared_function_name(tool: &Value) -> Option<&str> {
+    tool.get("function")
+        .unwrap_or(tool)
+        .get("name")
+        .and_then(Value::as_str)
 }
 
 /// If a Responses API function tool takes a single string parameter, return
 /// that parameter's name.
-fn function_tool_string_field(tool: &Value) -> Option<String> {
-    let properties = tool.get("parameters")?.get("properties")?.as_object()?;
+fn string_field_from_parameters(parameters: &Value) -> Option<String> {
+    let properties = parameters.get("properties")?.as_object()?;
     if properties.len() != 1 {
         return None;
     }
+
     let (field, schema) = properties.iter().next()?;
     (schema.get("type").and_then(Value::as_str) == Some("string")).then(|| field.clone())
 }
 
-fn custom_argument_field(name: &str) -> &'static str {
+pub(crate) fn function_tool_string_field(tool: &Value) -> Option<String> {
+    string_field_from_parameters(tool.get("function").unwrap_or(tool).get("parameters")?)
+}
+
+pub(crate) fn apply_patch_chat_description(argument_field: &str, original: Option<&str>) -> String {
+    let mut description = format!(
+        "Apply a Codex patch. Use this as a normal function tool and pass the complete \
+patch text in the `{argument_field}` string argument.
+
+Syntax:
+
+*** Begin Patch
+*** Update File: path/to/file
+@@
+ context line
+-old line
++new line
+*** End Patch
+
+Rule:
+
+First/final lines are exactly `*** Begin Patch` / `*** End Patch`.
+Use `*** Add File:` / `*** Delete File:` / `*** Update File:` to create/delete/modify a file.
+Use file paths permitted by the caller's workspace and editing rules.
+For `*** Add File:`, prefix every content line with `+`.
+Use `@@` or `@@ <context>` to locate update hunks; do not use unified-diff line numbers.
+Use `*** Move to:` for renames and `*** End of File` to anchor a change at the end of a file.
+Update-hunk lines must start with ` ` (for context lines), `-` (for old lines), or `+` (for new lines). \
+Omit context lines when changed lines uniquely locate the edit."
+    );
+
+    // Remove only known Codex transport prose. Never replace the complete
+    // caller-supplied description: it can contain independent editing rules.
+    let original = original.unwrap_or_default();
+    let additional = original.strip_prefix(&description).unwrap_or(original);
+    let mut additional = additional
+        .strip_prefix("\n\nAdditional tool instructions:\n")
+        .unwrap_or(additional)
+        .to_string();
+    for obsolete in [
+        "This is a FREEFORM tool, so do not wrap the patch in JSON.",
+        "This is a FREEFORM tool...",
+        "This is a FREEFORM tool.",
+        "Do not wrap the patch in JSON.",
+        "FREEFORM: do not use JSON",
+    ] {
+        let lower = additional.to_ascii_lowercase();
+        for (start, matched) in lower
+            .match_indices(&obsolete.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            additional.replace_range(start..start + matched.len(), "");
+        }
+    }
+    if !additional.trim().is_empty() {
+        description.push_str("\n\nAdditional tool instructions:\n");
+        description.push_str(additional.trim());
+    }
+    description
+}
+
+pub(crate) fn custom_argument_field(name: &str) -> &'static str {
     if name == "apply_patch" {
         "patch"
     } else {
@@ -547,7 +683,7 @@ pub(crate) fn custom_tool_input(arguments: &str, argument_field: &str) -> String
         .unwrap_or_else(|| arguments.to_string())
 }
 
-fn tool_denylist_from_env() -> HashSet<String> {
+pub(crate) fn tool_denylist_from_env() -> HashSet<String> {
     std::env::var("CODEX_RELAY_TOOL_DENYLIST")
         .unwrap_or_default()
         .split(',')
@@ -606,10 +742,17 @@ fn convert_custom_tool(tool: &Value, denied: &HashSet<String>) -> Option<Value> 
         return None;
     }
     let argument_field = custom_argument_field(name);
-    let description = tool
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("Provide the raw custom tool input.");
+    let description = if name == "apply_patch" {
+        apply_patch_chat_description(
+            argument_field,
+            tool.get("description").and_then(Value::as_str),
+        )
+    } else {
+        tool.get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("Provide the raw custom tool input.")
+            .to_string()
+    };
     Some(json!({
         "type": "function",
         "function": {
@@ -661,9 +804,21 @@ fn convert_tool_with_name(tool: &Value, override_name: Option<&str>) -> Value {
     // Already in Chat Completions format if it has a "function" sub-object.
     if obj.contains_key("function") {
         let mut tool = tool.clone();
-        if let Some(name) = override_name {
-            if let Some(func) = tool.get_mut("function").and_then(Value::as_object_mut) {
+        if let Some(func) = tool.get_mut("function").and_then(Value::as_object_mut) {
+            if let Some(name) = override_name {
                 func.insert("name".into(), Value::String(name.to_string()));
+            }
+            let effective_name = func.get("name").and_then(Value::as_str);
+            if effective_name == Some("apply_patch") {
+                let argument_field = func
+                    .get("parameters")
+                    .and_then(string_field_from_parameters)
+                    .unwrap_or_else(|| custom_argument_field("apply_patch").to_string());
+                let description = apply_patch_chat_description(
+                    &argument_field,
+                    func.get("description").and_then(Value::as_str),
+                );
+                func.insert("description".into(), Value::String(description));
             }
         }
         return tool;
@@ -676,7 +831,18 @@ fn convert_tool_with_name(tool: &Value, override_name: Option<&str>) -> Value {
         } else if let Some(v) = obj.get("name") {
             func.insert("name".into(), v.clone());
         }
-        if let Some(v) = obj.get("description") {
+        let effective_name = override_name.or_else(|| obj.get("name").and_then(Value::as_str));
+        if effective_name == Some("apply_patch") {
+            let argument_field = function_tool_string_field(tool)
+                .unwrap_or_else(|| custom_argument_field("apply_patch").to_string());
+            func.insert(
+                "description".into(),
+                Value::String(apply_patch_chat_description(
+                    &argument_field,
+                    obj.get("description").and_then(Value::as_str),
+                )),
+            );
+        } else if let Some(v) = obj.get("description") {
             func.insert("description".into(), v.clone());
         }
         if let Some(v) = obj.get("parameters") {
@@ -754,6 +920,12 @@ pub fn from_chat_response_with_tool_maps(
     if crate::quirks::quirk_enabled("dsml_heal") {
         crate::dsml::heal_chat_message(&mut choice.message);
     }
+
+    // Mistral-hosted GLM returns `content` as structured blocks
+    // (`[{type:"text"},{type:"thinking"}]`) in blocking responses too, not only
+    // in SSE deltas. Flatten it before anything reads `text_content()`, which
+    // yields "" for non-string content and would silently drop the reply.
+    choice.message.normalize_response_content();
 
     // Reasoning models served without a vLLM reasoning parser leak `<think>`
     // markup into the text content instead of `reasoning_content`; split it out
@@ -915,6 +1087,69 @@ fn is_contentless_response_message(item: &Value) -> bool {
         && is_content_value_contentless(item.get("content"))
 }
 
+fn prepend_request_instructions(messages: &mut Vec<ChatMessage>, system_text: Option<&String>) {
+    let Some(system) = system_text else { return };
+    let mut current_system = ChatMessage {
+        role: "system".into(),
+        content: Some(Value::String(system.clone())),
+        reasoning_content: None,
+        tool_calls: None,
+        tool_call_id: None,
+        name: None,
+    };
+    if messages
+        .first()
+        .is_some_and(|message| message.role == "system")
+    {
+        merge_system_message(&mut current_system, messages.remove(0));
+    }
+    messages.insert(0, current_system);
+}
+
+fn request_turn_reasoning(
+    sessions: &SessionStore,
+    messages: &[ChatMessage],
+    assistant: &ChatMessage,
+    system_text: Option<&String>,
+) -> Option<String> {
+    // Reasoning is indexed against the actual upstream context, which includes
+    // the current request instructions even though retained history excludes them.
+    if system_text.is_some() {
+        let mut prior = messages.to_vec();
+        prepend_request_instructions(&mut prior, system_text);
+        sessions.get_turn_reasoning(&prior, assistant)
+    } else {
+        sessions.get_turn_reasoning(messages, assistant)
+    }
+}
+
+fn merge_system_message(existing: &mut ChatMessage, incoming: ChatMessage) {
+    existing.content = match (existing.content.take(), incoming.content) {
+        (Some(Value::String(mut base)), Some(Value::String(runtime))) => {
+            if !base.trim().is_empty() && !runtime.trim().is_empty() {
+                base.push_str("\n\n");
+            }
+            base.push_str(&runtime);
+            Some(Value::String(base))
+        }
+        (content, None) | (None, content) => content,
+        (Some(base), Some(runtime)) => {
+            let mut parts = system_content_parts(base);
+            parts.push(json!({"type": "text", "text": "\n\n"}));
+            parts.extend(system_content_parts(runtime));
+            Some(Value::Array(parts))
+        }
+    };
+}
+
+fn system_content_parts(content: Value) -> Vec<Value> {
+    match content {
+        Value::Array(parts) => parts,
+        Value::String(text) => vec![json!({"type": "text", "text": text})],
+        content => vec![json!({"type": "text", "text": content.to_string()})],
+    }
+}
+
 fn response_message_to_chat(item: &Value) -> ChatMessage {
     let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
     ChatMessage {
@@ -1047,6 +1282,158 @@ mod tests {
             instructions: None,
             reasoning: None,
         }
+    }
+
+    #[test]
+    fn glm_thinking_switch_is_provider_aware() {
+        // Mistral rejects the top-level `thinking` field (422 extra_forbidden),
+        // so the glm_thinking quirk must not shape requests for it. Mistral-
+        // hosted GLM still reasons: it streams structured `thinking` content
+        // blocks by default, which the SSE parser routes to reasoning events.
+        let mut req = base_req(ResponsesInput::Text("hi".into()));
+        req.model = "zai-glm-5-3-flash".into();
+        let sessions = SessionStore::new();
+
+        let mistral =
+            to_chat_request_with_upstream(&req, vec![], &sessions, Some("api.mistral.ai"));
+        assert!(
+            mistral.thinking.is_none(),
+            "Mistral request must not carry the thinking switch"
+        );
+
+        // The same GLM model against any other upstream keeps the quirk's
+        // established behavior (issue #26).
+        let other =
+            to_chat_request_with_upstream(&req, vec![], &sessions, Some("open.bigmodel.cn"));
+        assert_eq!(
+            other.thinking.map(|t| t.kind).as_deref(),
+            Some("enabled"),
+            "non-Mistral GLM request must keep the thinking switch"
+        );
+    }
+
+    #[test]
+    fn glm_thinking_switch_applies_without_upstream_host() {
+        // Callers without upstream context (legacy to_chat_request) keep the
+        // original behavior: GLM-like model names always get the switch.
+        let mut req = base_req(ResponsesInput::Text("hi".into()));
+        req.model = "glm-5.2".into();
+        let chat = to_chat_request(&req, vec![], &SessionStore::new());
+        assert_eq!(chat.thinking.map(|t| t.kind).as_deref(), Some("enabled"));
+    }
+
+    fn reasoning_replay_request() -> ResponsesRequest {
+        // Turn 2 replay: Codex re-sends the previous assistant function_call
+        // plus its output. The session store holds the reasoning recorded
+        // during turn 1 (Mistral GLM streams it as structured thinking
+        // blocks), which the translation injects into the assistant message.
+        let mut req = base_req(ResponsesInput::Messages(vec![
+            json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "shell",
+                "arguments": "{\"cmd\":\"ls\"}"
+            }),
+            json!({
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": "file list"
+            }),
+        ]));
+        req.model = "zai-glm-5-3-flash".into();
+        req
+    }
+
+    #[test]
+    fn mistral_upstream_strips_history_reasoning_content() {
+        // quirk_enabled() reads process env; hold the lock so the kill-switch
+        // test cannot mutate CODEX_RELAY_DISABLE_QUIRKS mid-run.
+        let _guard = ENV_LOCK.lock().unwrap();
+        let sessions = SessionStore::new();
+        sessions.store_reasoning("call_1".into(), "hidden reasoning".into());
+
+        let mistral = to_chat_request_with_upstream(
+            &reasoning_replay_request(),
+            vec![],
+            &sessions,
+            Some("api.mistral.ai"),
+        );
+
+        let assistant = &mistral.messages[0];
+        assert_eq!(assistant.role, "assistant");
+        assert!(
+            assistant.reasoning_content.is_none(),
+            "Mistral rejects reasoning_content on assistant messages (422 extra_forbidden)"
+        );
+        // Tool-call replay and ordering must survive the strip.
+        let calls = assistant.tool_calls.as_ref().expect("tool calls kept");
+        assert_eq!(calls[0]["id"], "call_1");
+        assert_eq!(calls[0]["function"]["name"], "shell");
+        assert_eq!(mistral.messages[1].role, "tool");
+        assert_eq!(mistral.messages[1].tool_call_id.as_deref(), Some("call_1"));
+
+        // The serialized wire shape must not contain the field anywhere.
+        let wire = serde_json::to_value(&mistral).unwrap();
+        for message in wire["messages"].as_array().unwrap() {
+            assert!(
+                message.get("reasoning_content").is_none(),
+                "wire message still carries reasoning_content: {message}"
+            );
+        }
+
+        // The session store is untouched: retained history keeps the
+        // reasoning so other consumers and providers can still use it.
+        let retained = &mistral.retained_messages[0];
+        assert_eq!(
+            retained.reasoning_content.as_deref(),
+            Some("hidden reasoning")
+        );
+    }
+
+    #[test]
+    fn non_mistral_upstream_keeps_history_reasoning_content() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let sessions = SessionStore::new();
+        sessions.store_reasoning("call_1".into(), "hidden reasoning".into());
+
+        for host in [None, Some("open.bigmodel.cn"), Some("127.0.0.1")] {
+            let chat =
+                to_chat_request_with_upstream(&reasoning_replay_request(), vec![], &sessions, host);
+            let assistant = &chat.messages[0];
+            assert_eq!(
+                assistant.reasoning_content.as_deref(),
+                Some("hidden reasoning"),
+                "host {host:?} must keep replayed reasoning_content"
+            );
+            let wire = serde_json::to_value(&chat).unwrap();
+            assert_eq!(
+                wire["messages"][0]["reasoning_content"],
+                json!("hidden reasoning"),
+                "host {host:?} wire shape must carry reasoning_content"
+            );
+        }
+    }
+
+    #[test]
+    fn mistral_reasoning_strip_honors_the_kill_switch() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let sessions = SessionStore::new();
+        sessions.store_reasoning("call_1".into(), "hidden reasoning".into());
+
+        std::env::set_var("CODEX_RELAY_DISABLE_QUIRKS", "mistral_reasoning_content");
+        let chat = to_chat_request_with_upstream(
+            &reasoning_replay_request(),
+            vec![],
+            &sessions,
+            Some("api.mistral.ai"),
+        );
+        std::env::remove_var("CODEX_RELAY_DISABLE_QUIRKS");
+
+        assert_eq!(
+            chat.messages[0].reasoning_content.as_deref(),
+            Some("hidden reasoning"),
+            "disabling the quirk must restore the unstripped request shape"
+        );
     }
 
     #[test]
@@ -2377,18 +2764,72 @@ mod tests {
     }
 
     /// When both `instructions` and a developer input item provide a system
-    /// prompt, the later one (from input items) wins.
+    /// prompt, both instruction layers must reach the upstream.
     #[test]
-    fn test_system_from_input_replaces_instructions() {
+    fn test_developer_input_merges_with_instructions() {
         let sessions = SessionStore::new();
         let mut req = base_req(ResponsesInput::Messages(vec![
             json!({"type": "message", "role": "user", "content": "hi"}),
-            json!({"type": "message", "role": "developer", "content": "override"}),
+            json!({"type": "message", "role": "developer", "content": "runtime"}),
         ]));
-        req.instructions = Some("original".into());
+        req.instructions = Some("base".into());
+
         let chat = to_chat_request(&req, vec![], &sessions);
+
         assert_eq!(chat.messages[0].role, "system");
-        assert_eq!(chat.messages[0].text_content(), "override");
+        assert_eq!(chat.messages[0].text_content(), "base\n\nruntime");
+    }
+
+    #[test]
+    fn test_multipart_developer_merges_with_instructions() {
+        let sessions = SessionStore::new();
+        let mut req = base_req(ResponsesInput::Messages(vec![
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": [
+                    {"type": "input_text", "text": "<skills>rules</skills>"},
+                    {"type": "input_text", "text": "<permissions>workspace</permissions>"}
+                ]
+            }),
+            json!({"type": "message", "role": "user", "content": "hi"}),
+        ]));
+        req.instructions = Some("local coder base".into());
+
+        let chat = to_chat_request(&req, vec![], &sessions);
+
+        assert_eq!(
+            chat.messages[0].text_content(),
+            "local coder base\n\n<skills>rules</skills><permissions>workspace</permissions>"
+        );
+    }
+
+    #[test]
+    fn test_current_instructions_refresh_without_dropping_developer_history() {
+        let sessions = SessionStore::new();
+        let mut initial = base_req(ResponsesInput::Messages(vec![json!({
+            "type": "message", "role": "developer", "content": "old runtime"
+        })]));
+        initial.instructions = Some("old base".into());
+        let history = to_chat_request(&initial, vec![], &sessions).retained_messages;
+
+        let mut req = base_req(ResponsesInput::Messages(vec![
+            json!({
+                "type": "message",
+                "role": "developer",
+                "content": "current runtime"
+            }),
+            json!({"type": "message", "role": "user", "content": "hi"}),
+        ]));
+
+        req.instructions = Some("current base".into());
+
+        let chat = to_chat_request(&req, history, &sessions);
+
+        assert_eq!(
+            chat.messages[0].text_content(),
+            "current base\n\nold runtime\n\ncurrent runtime"
+        );
     }
 
     // ── Model name mapping tests (#4) ─────────────────────────────────

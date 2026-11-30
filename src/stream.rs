@@ -24,7 +24,7 @@ use crate::{
         response_function_name_for_responses, uses_plaintext_collaboration_args,
         validate_tool_call_entries, CustomToolMap, NamespaceToolMap,
     },
-    types::{ChatMessage, ChatRequest, ChatStreamChoice, ChatStreamChunk, ChatUsage},
+    types::{ChatMessage, ChatRequest, ChatStreamChoice, ChatStreamChunk, ChatUsage, DeltaContent},
     upstream_request::UpstreamRequestConfig,
 };
 
@@ -47,6 +47,8 @@ pub struct StreamArgs {
     pub model: String,
     pub corpus: Option<CorpusRecorder>,
     pub previous_response_id: Option<String>,
+    /// Opt-in lifecycle trace (CODEX_RELAY_TRACE_TIMINGS); inert when disabled.
+    pub trace: crate::timing::RequestTrace,
 }
 
 struct ToolCallAccum {
@@ -58,12 +60,11 @@ struct ToolCallAccum {
 fn is_inert_terminal_usage_choice(choice: &ChatStreamChoice) -> bool {
     choice.finish_reason.is_none()
         && choice.delta.role.is_none()
-        && choice
-            .delta
-            .content
-            .as_deref()
-            .map(str::is_empty)
-            .unwrap_or(true)
+        && match &choice.delta.content {
+            None => true,
+            Some(DeltaContent::Text(text)) => text.is_empty(),
+            Some(DeltaContent::Blocks(blocks)) => blocks.is_empty(),
+        }
         && choice
             .delta
             .reasoning_content
@@ -124,6 +125,7 @@ pub fn translate_stream(
         model,
         corpus,
         previous_response_id,
+        mut trace,
     } = args;
     let msg_item_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     let reasoning_item_id = format!("rs_{}", uuid::Uuid::new_v4().simple());
@@ -148,6 +150,7 @@ pub fn translate_stream(
             Ok(body) => body,
             Err(e) => {
                 error!("upstream request body error: {e}");
+                trace.finish(&response_id, false);
                 yield Ok(Event::default().event("response.failed").data(
                     json!({"type": "response.failed", "response": {"id": &response_id, "status": "failed", "error": {"code": "request_body_error", "message": e.to_string()}}}).to_string()
                 ));
@@ -156,8 +159,11 @@ pub fn translate_stream(
         };
         let allowed_tool_names = allowed_upstream_tool_names(&chat_req.tools, &upstream_body);
 
-        let upstream = match builder.json(&upstream_body).send().await {
+        let builder = builder.json(&upstream_body);
+        trace.mark(crate::timing::Phase::UpstreamSent);
+        let upstream = match builder.send().await {
             Ok(r) if r.status().is_success() => {
+                trace.mark(crate::timing::Phase::UpstreamHeaders);
                 // Observe the exact gateway receipt, without forwarding native
                 // Codex identifiers (Bifrost would use them for key affinity).
                 if let Some(codex_thread_id) = codex_thread_id {
@@ -176,6 +182,7 @@ pub fn translate_stream(
                 let status = r.status();
                 let body = r.text().await.unwrap_or_default();
                 error!("upstream {status}: {body}");
+                trace.finish(&response_id, false);
                 yield Ok(Event::default().event("response.failed").data(
                     json!({"type": "response.failed", "response": {"id": &response_id, "status": "failed", "error": {"code": status.as_u16().to_string(), "message": body}}}).to_string()
                 ));
@@ -183,6 +190,7 @@ pub fn translate_stream(
             }
             Err(e) => {
                 error!("upstream request failed: {e}");
+                trace.finish(&response_id, false);
                 yield Ok(Event::default().event("response.failed").data(
                     json!({"type": "response.failed", "response": {"id": &response_id, "status": "failed", "error": {"code": "connection_error", "message": e.to_string()}}}).to_string()
                 ));
@@ -271,6 +279,7 @@ pub fn translate_stream(
                         }
                         Ok(chunk) => {
                             let ChatStreamChunk { choices, usage } = chunk;
+                            trace.mark(crate::timing::Phase::FirstUpstreamEvent);
                             let has_usage = usage.is_some();
                             if has_usage {
                                 stream_usage = usage;
@@ -304,20 +313,30 @@ pub fn translate_stream(
                                 // isolate DSML before healing visible reasoning.
                                 // This matches the blocking translation order.
                                 let dsml_content = dsml_filter
-                                    .push(choice.delta.content.as_deref().unwrap_or(""));
+                                    .push(choice.delta.content_text().as_deref().unwrap_or(""));
                                 let think = think_filter.push(&dsml_content);
-                                // Reasoning/thinking content (kimi-k2.6, GLM, etc.).
-                                // Field name varies by provider (reasoning_content
-                                // vs reasoning) — normalized via reasoning_text().
+                                // Reasoning/thinking content arrives on three
+                                // channels: the native `reasoning_content` /
+                                // `reasoning` fields (kimi-k2.6, GLM native),
+                                // `thinking` blocks inside structured content
+                                // (Mistral-hosted GLM), and `<think>` markup
+                                // healed out of the text stream (quirk
+                                // think_tags).
+                                // Structured thinking is part of the content
+                                // stream, so it precedes the healed text.
                                 {
-                                    let reasoning_delta = match choice.delta.reasoning_text() {
-                                        Some(native) if think.reasoning.is_empty() => native.to_string(),
-                                        Some(native) => format!("{native}{}", think.reasoning),
-                                        None => think.reasoning.clone(),
-                                    };
+                                    let mut reasoning_delta = String::new();
+                                    if let Some(native) = choice.delta.reasoning_text() {
+                                        reasoning_delta.push_str(native);
+                                    }
+                                    if let Some(structured) = choice.delta.thinking_text() {
+                                        reasoning_delta.push_str(&structured);
+                                    }
+                                    reasoning_delta.push_str(&think.reasoning);
                                     let rc = reasoning_delta.as_str();
                                     if !rc.is_empty() {
                                         reasoning_chunks += 1;
+                                        trace.mark(crate::timing::Phase::FirstReasoning);
                                         let output_index = match reasoning_output_index {
                                             Some(idx) => idx,
                                             None => {
@@ -354,6 +373,7 @@ pub fn translate_stream(
                                 // Visible text after DSML and think healing.
                                 let content = think.text;
                                 if !content.is_empty() {
+                                    trace.mark(crate::timing::Phase::FirstText);
                                     let output_index = match message_output_index {
                                         Some(idx) => idx,
                                         None => {
@@ -419,6 +439,8 @@ pub fn translate_stream(
             }
         }
 
+        trace.mark(crate::timing::Phase::UpstreamCompleted);
+
         // Decide the terminal state before flushing filters or marking any
         // output item completed. Partial deltas may already have reached the
         // client, but a truncated or malformed stream must never authorize a
@@ -442,6 +464,7 @@ pub fn translate_stream(
                 "stream disconnected before completion".to_string(),
             ));
             warn!("upstream stream failed before completion: {message}");
+            trace.finish(&response_id, false);
             yield Ok(Event::default()
                 .event("response.failed")
                 .data(json!({
@@ -553,6 +576,7 @@ pub fn translate_stream(
             &allowed_tool_names,
         ) {
             warn!("rejecting invalid upstream tool calls: {message}");
+            trace.finish(&response_id, false);
             yield Ok(Event::default()
                 .event("response.failed")
                 .data(json!({
@@ -751,7 +775,7 @@ pub fn translate_stream(
             // Save the full request conversation (including current input items)
             // so that history is complete for the next turn.
             let mut messages = request_messages;
-            messages.push(assistant_msg);
+            messages.push(assistant_msg.clone());
             if let Some(corpus) = &corpus {
                 corpus.record_turn(
                     previous_response_id.as_deref(),
@@ -760,7 +784,9 @@ pub fn translate_stream(
                     &messages,
                 );
             }
-            sessions.save_with_id(response_id.clone(), messages);
+            let mut retained_history = chat_req.retained_messages;
+            retained_history.push(assistant_msg);
+            sessions.save_with_id(response_id.clone(), retained_history);
 
             // Build output array for response.completed
             let mut indexed_output_items: Vec<(usize, Value)> = Vec::new();
@@ -788,6 +814,8 @@ pub fn translate_stream(
                 .collect();
             let usage = stream_usage.unwrap_or_default();
             debug!("cache(stream): {}", usage.cache_summary());
+            trace.record_usage(usage.prompt_tokens, usage.completion_tokens);
+            trace.finish(&response_id, true);
 
             yield Ok(Event::default()
                 .event("response.completed")
@@ -813,6 +841,7 @@ pub fn translate_stream(
             // to avoid creating an assistant-with-tool_calls gap in history
             // that causes upstream "insufficient tool messages" errors.
             warn!("stream disconnected before [DONE] — discarding partial turn");
+            trace.finish(&response_id, false);
             yield Ok(Event::default()
                 .event("response.failed")
                 .data(json!({

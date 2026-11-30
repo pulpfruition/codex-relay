@@ -1,9 +1,11 @@
 pub mod corpus;
 pub mod dsml;
+pub mod opencode;
 pub mod quirks;
 pub mod session;
 pub mod stream;
 pub mod think;
+pub mod timing;
 pub mod translate;
 pub mod types;
 pub mod upstream_request;

@@ -80,7 +80,9 @@ env_key = "DEEPSEEK_API_KEY"
 | `--bind` | `CODEX_RELAY_BIND` | `127.0.0.1` | IP address to bind the listener to (e.g. `0.0.0.0` to accept remote connections) |
 | `--upstream` | `CODEX_RELAY_UPSTREAM` | `https://openrouter.ai/api/v1` | Upstream Chat Completions base URL |
 | `--api-key` | `CODEX_RELAY_API_KEY` | _(empty)_ | API key forwarded to upstream |
-| `--upstream-extra-params` | `CODEX_RELAY_UPSTREAM_EXTRA_PARAMS` | _(empty)_ | JSON object merged into each upstream Chat Completions request |
+| `--opencode-go-compat` | `CODEX_RELAY_OPENCODE_GO_COMPAT` | `false` | Enable OpenCode Go compatibility normalization and schema-reference stripping |
+| `--max-request-bytes` | `CODEX_RELAY_MAX_REQUEST_BYTES` | `67108864` | Maximum inbound Responses request size |
+| `--upstream-extra-params` | `CODEX_RELAY_UPSTREAM_EXTRA_PARAMS` | _(empty)_ | JSON object merged into each upstream request |
 | `--drop-upstream-params` | `CODEX_RELAY_DROP_PARAMS` | _(empty)_ | JSON array of top-level upstream request parameters to remove |
 | `--model-map` | `CODEX_RELAY_MODEL_MAP` | _(empty)_ | Comma-separated `source:target` model name translations |
 | `--print-config` | _(none)_ | — | Print a Codex config snippet and exit |
@@ -128,6 +130,18 @@ codex-relay --upstream https://api.deepseek.com/v1 --api-key "$DEEPSEEK_API_KEY"
 - **Model catalog** — proxies `/v1/models` from the upstream provider
 - **Auto-config** — `--print-config` generates a complete Codex config with model metadata
 
+### Shutdown
+
+Ctrl-C, or SIGTERM on Unix, stops accepting new connections and waits for active
+requests to finish, including streaming responses. Normal shutdown exits with
+status 0. When disk history or corpus recording is enabled, completed Chat
+Completions turns are written before normal shutdown completes.
+
+The first signal waits without a timeout. A second supported shutdown signal
+interrupts a stalled drain and exits with status 1; unfinished requests can be
+interrupted. Signal listeners are registered before the server announces
+readiness, and registration failures exit with a nonzero status.
+
 ## Configuration
 
 | Variable | Default | Description |
@@ -136,7 +150,9 @@ codex-relay --upstream https://api.deepseek.com/v1 --api-key "$DEEPSEEK_API_KEY"
 | `CODEX_RELAY_BIND` | `127.0.0.1` | IP address to bind the listener to (e.g. `0.0.0.0` to accept remote connections) |
 | `CODEX_RELAY_UPSTREAM` | `https://openrouter.ai/api/v1` | Upstream Chat Completions base URL |
 | `CODEX_RELAY_API_KEY` | _(empty)_ | API key forwarded to upstream |
-| `CODEX_RELAY_UPSTREAM_EXTRA_PARAMS` | _(empty)_ | JSON object merged into each upstream Chat Completions request body |
+| `CODEX_RELAY_OPENCODE_GO_COMPAT` | `false` | Enable OpenCode Go compatibility normalization and schema-reference stripping |
+| `CODEX_RELAY_MAX_REQUEST_BYTES` | `67108864` | Maximum inbound Responses request size |
+| `CODEX_RELAY_UPSTREAM_EXTRA_PARAMS` | _(empty)_ | JSON object merged into each upstream request body |
 | `CODEX_RELAY_DROP_PARAMS` | _(empty)_ | JSON array of top-level upstream request parameter names to remove before forwarding |
 | `CODEX_RELAY_MODEL_MAP` | _(empty)_ | Comma-separated `source:target` model name translations (e.g., `gpt-5.4:deepseek-v4-pro`) |
 | `CODEX_RELAY_TOOL_DENYLIST` | _(empty)_ | Comma-separated tool names to remove before forwarding tools to the upstream model |
@@ -150,6 +166,65 @@ codex-relay --upstream https://api.deepseek.com/v1 --api-key "$DEEPSEEK_API_KEY"
 | `RUST_LOG` | `codex_relay=info` | Log verbosity |
 
 ## Platform quirks
+
+### OpenCode Go compatibility
+
+This opt-in mode sends **all** requests to the configured upstream's native
+`/responses` endpoint instead of translating them to `/chat/completions`. Use
+an upstream and model that support native Responses (for example, Muse on
+OpenCode Go); there is no automatic fallback to Chat Completions.
+
+```bash
+CODEX_RELAY_OPENCODE_GO_COMPAT=true \
+  codex-relay --upstream https://opencode.ai/zen/go/v1 --api-key "$OPENCODE_GO_API_KEY"
+```
+
+The bridge normalizes custom tools to structured functions, flattens namespace
+tools, and bounds upstream tool names to 64 bytes. It restores the original
+client identities on both JSON responses and SSE events, including Codex
+`apply_patch` custom calls and namespace routing. History items, forced
+`tool_choice`, and `allowed_tools` choices use the same mapping. Ambiguous
+names or forced choices targeting unavailable tools return HTTP 422.
+
+Text and reasoning SSE events are forwarded as they arrive, with keepalives
+while the provider is idle. Custom tool arguments are buffered **per tool**
+until complete JSON is available, then emitted as raw custom-input events.
+Malformed/truncated streams produce `response.failed`; unknown or duplicate
+tool calls, including undeclared native call types, are rejected. Hosted search
+calls require a declared and forwarded `web_search_preview` tool. Response usage
+and other provider metadata survive the translation. `apply_patch` descriptions
+retain caller-supplied editing constraints when their transport prose is normalized.
+
+Provider-specific workarounds are limited to this mode:
+
+- Orphan function/custom tool outputs without a `call_id` become explicitly
+  labeled, untrusted **user** messages, never developer/system instructions.
+- JSON Schema `$ref` keywords are removed from tool parameter schemas while
+  preserving sibling constraints, literal property names, and example data.
+  This can broaden the accepted schema: enable it only for an upstream that
+  requires this workaround.
+- Unsupported hosted tools are dropped (`web_search_preview` is preserved).
+- `reasoning.effort=none` is removed while preserving other reasoning fields.
+
+Model mappings, tool denylists, and upstream extra/drop parameters also apply
+in this mode. A tool injected through extra parameters cannot authorize a
+call absent from the original client declarations. Overrides that change the
+client's streaming mode are rejected.
+
+An incoming `x-opencode-session` header (1–256 ASCII bytes) is forwarded.
+Otherwise, each new conversation gets a random identity; a known
+`previous_response_id` reuses its identity. Bindings are held in memory and
+bounded by `--max-sessions` and `--session-ttl-hours`. Clients replaying full
+history without `previous_response_id` should provide the session header to
+retain a provider session. Prompt text is never used as a session identifier.
+Native conversation history remains upstream; the relay's disk history store
+is used only by the Chat Completions path. Corpus recording with
+`--record-corpus` is not supported in native mode and is rejected at startup.
+Normalization logs contain change counts, not request contents or credentials.
+
+The configurable inbound body limit defaults to 64 MiB **in both modes**;
+raise `--max-request-bytes` / `CODEX_RELAY_MAX_REQUEST_BYTES` for larger image
+requests. Requests exceeding the limit return HTTP 413.
 
 Some providers need workarounds that are not part of the Responses ⇄ Chat Completions translation itself. These are registered as named quirks (see `src/quirks.rs` for the full registry, triggers, and removal criteria):
 
@@ -179,6 +254,10 @@ proc.terminate()
 
 Two layers — offline tests pin behavior against captured Codex wire-shape;
 live tests pin behavior against real provider APIs.
+
+Unix shutdown tests launch the real binary and send process signals. On dynamic
+Linux/glibc builds, startup-failure tests also compile a small C fault-injection
+fixture with `cc`; the fixture is loaded only into the test child process.
 
 ## Debugging tool round-trips
 
@@ -221,7 +300,13 @@ The disk backend writes JSON records under:
 ```
 
 Session records contain the translated Chat Completions `messages` retained for
-a response id. Reasoning records keep call-id and turn-fingerprint lookups used
+a response id. New records retain conversation input (including developer/system
+messages) and assistant replies, while excluding the request's top-level
+`instructions`/`system`. Send those top-level instructions again on each request
+where they should apply. Existing records without this separation preserve
+their system content to avoid discarding conversation rules.
+
+Reasoning records keep call-id and turn-fingerprint lookups used
 to round-trip provider reasoning content. The relay keeps only an in-memory
 index for disk-backed entries and loads payloads on demand.
 
@@ -346,11 +431,20 @@ This project is **not affiliated with, endorsed by, or sponsored by OpenAI**. "C
 ## Contributors
 
 - [myk5010](https://github.com/myk5010) — system/developer message ordering fix and model name mapping ([\#4](https://github.com/MetaFARS/codex-relay/pull/4))
-- [qcnhy](https://github.com/qcnhy) — streaming usage, MCP namespace bug reports, namespace tool-routing analysis, and independent verification ([\#5](https://github.com/MetaFARS/codex-relay/issues/5), [\#6](https://github.com/MetaFARS/codex-relay/issues/6), [\#17](https://github.com/MetaFARS/codex-relay/issues/17))
-- [JasonC93](https://github.com/JasonC93) — subagent tool-routing and spawned-agent context isolation reports ([\#10](https://github.com/MetaFARS/codex-relay/issues/10), [\#12](https://github.com/MetaFARS/codex-relay/issues/12))
+- [qcnhy](https://github.com/qcnhy) — streaming usage, MCP namespace bug reports, namespace tool-routing analysis, reasoning and apply_patch feature reports, nested-namespace and encrypted-content regression reports, and independent verification ([\#5](https://github.com/MetaFARS/codex-relay/issues/5), [\#6](https://github.com/MetaFARS/codex-relay/issues/6), [\#17](https://github.com/MetaFARS/codex-relay/issues/17), [\#26](https://github.com/MetaFARS/codex-relay/issues/26), [\#37](https://github.com/MetaFARS/codex-relay/issues/37), [\#39](https://github.com/MetaFARS/codex-relay/issues/39), [\#40](https://github.com/MetaFARS/codex-relay/issues/40), [\#60](https://github.com/MetaFARS/codex-relay/issues/60), [\#61](https://github.com/MetaFARS/codex-relay/issues/61))
+- [JasonC93](https://github.com/JasonC93) — subagent tool-routing and spawned-agent context isolation reports ([\#10](https://github.com/MetaFARS/codex-relay/issues/10), [\#12](https://github.com/MetaFARS/codex-relay/issues/12), [\#24](https://github.com/MetaFARS/codex-relay/issues/24))
 - [ma-buting](https://github.com/ma-buting) — namespace tool-name separator fix ([\#19](https://github.com/MetaFARS/codex-relay/pull/19))
 - [SaladDay](https://github.com/SaladDay) — prompt-cache accounting debug logs ([\#22](https://github.com/MetaFARS/codex-relay/pull/22))
 - [Cherno76](https://github.com/Cherno76) — prompt-cache hit tokens in Responses API usage ([\#23](https://github.com/MetaFARS/codex-relay/pull/23))
+- [the1here2me](https://github.com/the1here2me) — upstream parameter override request behind `--upstream-extra-params` and `--drop-upstream-params` ([\#29](https://github.com/MetaFARS/codex-relay/issues/29))
+- [andrewzah](https://github.com/andrewzah) — dropped `[DONE]` recovery, leaked `<think>` markup routing, parallel-test port races, and the outdated config-syntax report ([\#31](https://github.com/MetaFARS/codex-relay/issues/31), [\#32](https://github.com/MetaFARS/codex-relay/issues/32), [\#58](https://github.com/MetaFARS/codex-relay/issues/58), [\#46](https://github.com/MetaFARS/codex-relay/pull/46))
+- [0xAndoroid](https://github.com/0xAndoroid) — plaintext collaboration argument negotiation for subagents ([\#43](https://github.com/MetaFARS/codex-relay/pull/43))
+- [0x5446](https://github.com/0x5446) — empty-message filtering, `reasoning.effort` forwarding, and doubled-delimiter DSML healing ([\#47](https://github.com/MetaFARS/codex-relay/pull/47), [\#48](https://github.com/MetaFARS/codex-relay/pull/48), [\#49](https://github.com/MetaFARS/codex-relay/pull/49))
+- [dennisimoo](https://github.com/dennisimoo) — zero-argument tool-call wedge report ([\#57](https://github.com/MetaFARS/codex-relay/issues/57))
+- [dhruv-anand-aintech](https://github.com/dhruv-anand-aintech) — opt-in OpenCode Go compatibility mode ([\#64](https://github.com/MetaFARS/codex-relay/pull/64))
+- [365daysdreamer](https://github.com/365daysdreamer) — Codex instruction preservation and `apply_patch` tool-description normalization ([\#65](https://github.com/MetaFARS/codex-relay/pull/65))
+- [andrei-21](https://github.com/andrei-21) — graceful shutdown with request draining ([\#66](https://github.com/MetaFARS/codex-relay/pull/66))
+- [VikingOwl91](https://github.com/VikingOwl91) — Mistral structured SSE and GLM thinking compatibility, relay URL in the generated config, upstream context limits in the model catalog, and opt-in request lifecycle timing ([\#67](https://github.com/MetaFARS/codex-relay/pull/67), [\#68](https://github.com/MetaFARS/codex-relay/pull/68), [\#69](https://github.com/MetaFARS/codex-relay/pull/69), [\#70](https://github.com/MetaFARS/codex-relay/pull/70))
 
 ## License
 

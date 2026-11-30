@@ -1,9 +1,12 @@
 mod corpus;
 mod dsml;
+mod opencode;
 mod quirks;
 mod session;
+mod shutdown;
 mod stream;
 mod think;
+mod timing;
 mod translate;
 mod types;
 mod upstream_request;
@@ -45,6 +48,7 @@ fn bifrost_request_headers(headers: &HeaderMap) -> HeaderMap {
         })
         .collect()
 }
+const DEFAULT_MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -70,7 +74,19 @@ struct Args {
     #[arg(long, env = "CODEX_RELAY_API_KEY", default_value = "")]
     api_key: String,
 
-    /// JSON object merged into every upstream Chat Completions request body.
+    /// Enable compatibility workarounds for the OpenCode Go Responses endpoint.
+    #[arg(long, env = "CODEX_RELAY_OPENCODE_GO_COMPAT", default_value_t = false)]
+    opencode_go_compat: bool,
+
+    /// Maximum inbound Responses request size in bytes.
+    #[arg(
+        long,
+        env = "CODEX_RELAY_MAX_REQUEST_BYTES",
+        default_value_t = DEFAULT_MAX_REQUEST_BYTES
+    )]
+    max_request_bytes: usize,
+
+    /// JSON object merged into every upstream request body.
     #[arg(long, env = "CODEX_RELAY_UPSTREAM_EXTRA_PARAMS")]
     upstream_extra_params: Option<String>,
 
@@ -154,6 +170,8 @@ struct AppState {
     api_key: Arc<String>,
     upstream_request: Arc<UpstreamRequestConfig>,
     corpus: Option<CorpusRecorder>,
+    opencode_go_compat: bool,
+    opencode_sessions: opencode::SessionRegistry,
 }
 
 #[tokio::main]
@@ -166,6 +184,9 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    if args.opencode_go_compat && args.record_corpus.is_some() {
+        bail!("--record-corpus is not supported with native OpenCode Go Responses; disable recording or compatibility mode");
+    }
 
     let upstream = validate_upstream(&args.upstream)?;
     let upstream_request = Arc::new(UpstreamRequestConfig::from_raw(
@@ -192,11 +213,15 @@ async fn main() -> Result<()> {
                     .trim_end_matches(".io")
             })
             .unwrap_or("custom");
+        // Codex must dial the relay, not the upstream API, so the generated
+        // base_url comes from the relay's listener configuration.
+        let relay_base_url = local_relay_base_url(args.bind, args.port);
         print_codex_config(
             &client,
             &upstream,
             &api_key,
             provider_name,
+            &relay_base_url,
             args.model_catalog.as_deref(),
             args.model_template.as_deref(),
         )
@@ -239,6 +264,8 @@ async fn main() -> Result<()> {
         api_key: api_key.clone(),
         upstream_request: upstream_request.clone(),
         corpus,
+        opencode_go_compat: args.opencode_go_compat,
+        opencode_sessions: opencode::SessionRegistry::new(args.max_sessions, session_ttl),
     };
     info!(
         "session retention: store={} dir={} ttl={}h max_sessions={} max_session_memory={} MiB",
@@ -255,22 +282,27 @@ async fn main() -> Result<()> {
             upstream_request.drop_param_count()
         );
     }
+    if args.opencode_go_compat {
+        info!("OpenCode Go compatibility enabled");
+    }
+
+    // Register before starting the server or announcing readiness. Registration
+    // errors must reach main rather than complete an Axum shutdown future.
+    let signals = shutdown::Signals::new()?;
 
     // Fetch upstream model list asynchronously for user visibility
     tokio::spawn(log_upstream_models(client, Arc::new(upstream), api_key));
 
     tokio::spawn(cleanup_sessions(state.sessions.clone()));
 
-    // Disable axum's default 2 MiB body cap: Codex CLI may send base64-encoded
-    // image attachments that easily exceed it, and a framework-level 413 looks
-    // like a transport-layer death to Codex and crashes the session (#2).
-    // The relay binds 127.0.0.1 by default; --bind can expose it more widely,
-    // so be mindful of DoS when binding to a non-loopback address.
+    // Codex CLI may send base64-encoded image attachments that exceed Axum's
+    // default 2 MiB cap, but an unlimited body is an avoidable DoS risk when
+    // --bind exposes the listener beyond localhost. Keep the cap configurable.
     let app = Router::new()
         .route("/v1/responses", post(handle_responses))
         .route("/v1/models", get(handle_models))
         .fallback(handle_fallback)
-        .layer(DefaultBodyLimit::disable())
+        .layer(DefaultBodyLimit::max(args.max_request_bytes))
         .with_state(state.clone());
 
     let addr = std::net::SocketAddr::new(args.bind, args.port);
@@ -282,7 +314,7 @@ async fn main() -> Result<()> {
         listener.local_addr()?,
         state.upstream.as_ref()
     );
-    axum::serve(listener, app).await?;
+    shutdown::serve(listener, app, signals).await?;
 
     Ok(())
 }
@@ -351,6 +383,20 @@ async fn cleanup_sessions(sessions: SessionStore) {
     }
 }
 
+/// The relay's own endpoint as Codex should dial it: the configured bind
+/// address and port serving `/v1/responses`, not the upstream API. An
+/// unspecified bind address (0.0.0.0, ::) is replaced with its loopback so the
+/// generated URL is dialable from the same machine.
+fn local_relay_base_url(bind: std::net::IpAddr, port: u16) -> String {
+    let host = match bind {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_string(),
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => "[::1]".to_string(),
+        std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+    };
+    format!("http://{host}:{port}/v1")
+}
+
 /// Print a Codex config.toml snippet and optionally generate the full model
 /// catalog required by recent Codex versions.
 async fn print_codex_config(
@@ -358,6 +404,7 @@ async fn print_codex_config(
     upstream: &Url,
     api_key: &str,
     provider_name: &str,
+    relay_base_url: &str,
     model_catalog_path: Option<&std::path::Path>,
     model_template: Option<&str>,
 ) -> Result<()> {
@@ -367,28 +414,25 @@ async fn print_codex_config(
         builder = builder.bearer_auth(api_key);
     }
 
-    let models: Vec<String> = match builder.send().await {
+    let models: Vec<UpstreamModelInfo> = match builder.send().await {
         Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
-            Ok(body) => body
-                .get("data")
-                .or_else(|| body.get("models"))
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|m| m.get("id").and_then(|id| id.as_str()).map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            Ok(body) => upstream_models_from_response(&body),
             Err(e) => {
                 eprintln!("// Failed to parse upstream models: {e}");
                 eprintln!("// Falling back to a generic snippet. Replace <YOUR_MODEL> below.");
-                vec!["<YOUR_MODEL>".into()]
+                vec![UpstreamModelInfo {
+                    id: "<YOUR_MODEL>".into(),
+                    max_context_length: None,
+                }]
             }
         },
         status => {
             eprintln!("// Failed to fetch upstream models (status: {status:?})");
             eprintln!("// Falling back to a generic snippet. Replace <YOUR_MODEL> below.");
-            vec!["<YOUR_MODEL>".into()]
+            vec![UpstreamModelInfo {
+                id: "<YOUR_MODEL>".into(),
+                max_context_length: None,
+            }]
         }
     };
 
@@ -400,48 +444,97 @@ async fn print_codex_config(
             .with_context(|| format!("failed to write model catalog to {}", path.display()))?;
     }
 
+    let model = if !models.is_empty() && !models[0].id.starts_with('<') {
+        Some(models[0].id.as_str())
+    } else {
+        None
+    };
+    let model_catalog_line = model_catalog_path
+        .map(|path| -> Result<String> {
+            let absolute = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()?.join(path)
+            };
+            let absolute = absolute
+                .to_str()
+                .context("model catalog path is not valid UTF-8")?;
+            Ok(absolute.to_string())
+        })
+        .transpose()?;
+    let snippet = format_codex_config_snippet(
+        provider_name,
+        model,
+        model_catalog_line.as_deref(),
+        relay_base_url,
+    )?;
+
     println!(
         "# ── Codex config snippet for {} ──",
         upstream.host_str().unwrap_or("custom")
     );
     println!("# Copy the lines below into ~/.codex/config.toml");
     println!();
-    println!("model_provider = {}", toml_string(provider_name)?);
+    print!("{snippet}");
+    Ok(())
+}
 
-    if !models.is_empty() && !models[0].starts_with('<') {
-        println!("model = {}", toml_string(&models[0])?);
-    } else {
-        println!("model = \"<CHOOSE_A_MODEL>\"");
+/// Build the TOML body of the `--print-config` Codex snippet: the model
+/// selection plus the `[model_providers.*]` block. `base_url` is the local
+/// relay listener, not the upstream API — Codex sends Responses requests to
+/// the relay, which translates them for the upstream.
+fn format_codex_config_snippet(
+    provider_name: &str,
+    model: Option<&str>,
+    model_catalog_path: Option<&str>,
+    relay_base_url: &str,
+) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    writeln!(out, "model_provider = {}", toml_string(provider_name)?)?;
+    match model {
+        Some(model) => writeln!(out, "model = {}", toml_string(model)?)?,
+        None => writeln!(out, "model = \"<CHOOSE_A_MODEL>\"")?,
     }
-    if let Some(path) = model_catalog_path {
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
-        };
-        let absolute = absolute
-            .to_str()
-            .context("model catalog path is not valid UTF-8")?;
-        println!("model_catalog_json = {}", toml_string(absolute)?);
-    } else {
-        println!("# To register upstream models in Codex's model picker, rerun with:");
-        println!("#   --model-catalog ~/.codex/codex-relay-models.json");
+    match model_catalog_path {
+        Some(path) => writeln!(out, "model_catalog_json = {}", toml_string(path)?)?,
+        None => {
+            writeln!(
+                out,
+                "# To register upstream models in Codex's model picker, rerun with:"
+            )?;
+            writeln!(out, "#   --model-catalog ~/.codex/codex-relay-models.json")?;
+        }
     }
-    println!();
-    println!("[model_providers.{}]", toml_string(provider_name)?);
-    println!("name = {}", toml_string(provider_name)?);
-    println!(
-        "base_url = {}",
-        toml_string(upstream.as_str().trim_end_matches('/'))?
-    );
-    println!("wire_api = \"responses\"");
+    writeln!(out)?;
+    writeln!(out, "[model_providers.{}]", toml_string(provider_name)?)?;
+    writeln!(out, "name = {}", toml_string(provider_name)?)?;
+    writeln!(
+        out,
+        "# The relay must already be running and listening here: Codex talks to it,"
+    )?;
+    writeln!(
+        out,
+        "# and it translates for the upstream API. If Codex runs on another machine,"
+    )?;
+    writeln!(
+        out,
+        "# replace the loopback address with this host's address."
+    )?;
+    writeln!(out, "base_url = {}", toml_string(relay_base_url)?)?;
+    writeln!(out, "wire_api = \"responses\"")?;
+    writeln!(
+        out,
+        "# Codex only requires this variable to exist; the relay authenticates to"
+    )?;
+    writeln!(out, "# the upstream with its own CODEX_RELAY_API_KEY.")?;
     let env_key = format!(
         "{}_API_KEY",
         provider_name.to_uppercase().replace(['-', '.'], "_")
     );
-    println!("env_key = {}", toml_string(&env_key)?);
-    println!();
-    Ok(())
+    writeln!(out, "env_key = {}", toml_string(&env_key)?)?;
+    writeln!(out)?;
+    Ok(out)
 }
 
 fn toml_string(value: &str) -> Result<String> {
@@ -463,7 +556,7 @@ fn load_bundled_codex_catalog() -> Result<serde_json::Value> {
 
 fn build_model_catalog(
     mut catalog: serde_json::Value,
-    upstream_models: &[String],
+    upstream_models: &[UpstreamModelInfo],
     template_slug: Option<&str>,
     provider_name: &str,
 ) -> Result<serde_json::Value> {
@@ -490,14 +583,15 @@ fn build_model_catalog(
             .context("the installed Codex CLI returned an empty bundled catalog")?
     };
 
-    for (index, slug) in upstream_models.iter().enumerate() {
+    for (index, upstream_model) in upstream_models.iter().enumerate() {
+        let slug = &upstream_model.id;
         if slug.starts_with('<') {
             continue;
         }
         let existing_index = models
             .iter()
             .position(|model| model.get("slug").and_then(serde_json::Value::as_str) == Some(slug));
-        let props = estimate_model_properties(slug);
+        let props = estimate_model_properties(slug, upstream_model.max_context_length);
         let mut model = template.clone();
         let object = model
             .as_object_mut()
@@ -598,10 +692,76 @@ struct ModelProps {
     supports_reasoning_summaries: bool,
 }
 
+/// An upstream model as reported by its `/v1/models` endpoint, with the
+/// metadata the Codex catalog needs. Context-window field names differ by
+/// provider: Mistral reports `max_context_length`, OpenRouter
+/// `context_length`; many OpenAI-compatible providers report neither.
+#[derive(Debug, Clone)]
+struct UpstreamModelInfo {
+    id: String,
+    max_context_length: Option<u64>,
+}
+
+/// Extract the usable context-window size from one upstream model entry.
+/// Absent, non-integer, and zero values are treated as unknown so the
+/// heuristic estimate stays in charge instead of fabricating a window.
+///
+/// Field names differ by provider and none of them is standardised, so every
+/// known spelling is probed in descending confidence order:
+///
+/// | field                | provider                                  |
+/// |----------------------|-------------------------------------------|
+/// | `context_window`     | DeepSeek (`/v1/models`), some gateways    |
+/// | `max_context_length` | Mistral                                   |
+/// | `context_length`     | OpenRouter                                |
+/// | `max_model_len`      | vLLM and vLLM-based servers               |
+/// | `n_ctx`              | llama.cpp / llama-server                  |
+fn upstream_context_length(model: &serde_json::Value) -> Option<u64> {
+    [
+        "context_window",
+        "max_context_length",
+        "context_length",
+        "max_model_len",
+        "n_ctx",
+    ]
+    .iter()
+    .find_map(|key| model.get(*key).and_then(serde_json::Value::as_u64))
+    .filter(|length| *length > 0)
+}
+
+/// Parse a `/v1/models` response body (legacy `{data:[...]}` and Codex-style
+/// `{models:[...]}` shapes) into the upstream model list.
+fn upstream_models_from_response(body: &serde_json::Value) -> Vec<UpstreamModelInfo> {
+    body.get("data")
+        .or_else(|| body.get("models"))
+        .and_then(serde_json::Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| {
+                    let id = model.get("id").and_then(serde_json::Value::as_str)?;
+                    Some(UpstreamModelInfo {
+                        id: id.to_string(),
+                        max_context_length: upstream_context_length(model),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Heuristic-based model property estimation.
-/// Providers don't expose context window sizes in their /v1/models endpoint,
-/// so we use conservative defaults based on model family name.
-fn estimate_model_properties(model_id: &str) -> ModelProps {
+///
+/// Used only for providers that report nothing usable in `/v1/models`: many
+/// OpenAI-compatible endpoints expose no context metadata at all, so a
+/// conservative default per model family is better than none.
+///
+/// When the upstream *does* report a context length, it wins: the provider's
+/// own metadata is authoritative and the heuristic exists only for providers
+/// that report nothing. Codex derives its remaining-context display from
+/// `context_window`, so an underestimated window makes Codex clamp "context
+/// left" to 0% long before the model is actually full.
+fn estimate_model_properties(model_id: &str, upstream_context: Option<u64>) -> ModelProps {
     let lower = model_id.to_lowercase();
 
     // Reasoning models (DeepSeek-R1, kimi-k2.6, etc.)
@@ -613,7 +773,7 @@ fn estimate_model_properties(model_id: &str) -> ModelProps {
         || lower.contains("deepseek-v4");
 
     // Context window estimation by family
-    let (ctx, max_ctx) = if lower.contains("gpt-5") {
+    let (heuristic_ctx, heuristic_max_ctx) = if lower.contains("gpt-5") {
         (272_000, 1_000_000)
     } else if lower.contains("gpt-4.5") || lower.contains("gpt-4o") {
         (128_000, 128_000)
@@ -637,9 +797,13 @@ fn estimate_model_properties(model_id: &str) -> ModelProps {
         (128_000, 128_000)
     };
 
+    let upstream = upstream_context.filter(|length| *length <= u64::from(u32::MAX));
+    let context_window = upstream.unwrap_or(heuristic_ctx) as u32;
+    let max_context_window = upstream.unwrap_or(heuristic_max_ctx) as u32;
+
     ModelProps {
-        context_window: ctx,
-        max_context_window: max_ctx,
+        context_window,
+        max_context_window,
         supports_parallel_tool_calls: true,
         supports_reasoning_summaries: has_reasoning,
     }
@@ -804,19 +968,15 @@ async fn handle_responses(
 ) -> Response {
     let authorization = request_authorization(&headers);
     let bifrost_headers = bifrost_request_headers(&headers);
+    let mut trace = timing::RequestTrace::start();
     let req: ResponsesRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(e) => {
-            error!(
-                error_category = ?e.classify(),
-                line = e.line(),
-                column = e.column(),
-                body_bytes = body.len(),
-                "JSON parse error"
-            );
-            return (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response();
+        Ok(req) => req,
+        Err(error) => {
+            error!(error_category = ?error.classify(), line = error.line(), column = error.column(), body_bytes = body.len(), "request parse error");
+            return (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response();
         }
     };
+    trace.record_request_size(body.len(), &req.tools);
     debug!(
         "→ model={} stream={} input_items={} tools={} prev_resp={:?}",
         req.model,
@@ -839,7 +999,127 @@ async fn handle_responses(
         .filter(|value| value.len() == 36)
         .and_then(|value| uuid::Uuid::parse_str(value).ok());
 
-    handle_responses_inner(state, req, authorization, bifrost_headers, codex_thread_id).await
+    if state.opencode_go_compat {
+        let payload = match serde_json::from_slice(&body) {
+            Ok(payload) => payload,
+            Err(error) => {
+                return (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response()
+            }
+        };
+        return handle_opencode_responses(state, payload, req, headers).await;
+    }
+    handle_responses_inner(
+        state,
+        req,
+        authorization,
+        bifrost_headers,
+        codex_thread_id,
+        trace,
+    )
+    .await
+}
+
+async fn handle_opencode_responses(
+    state: AppState,
+    mut payload: serde_json::Value,
+    req: ResponsesRequest,
+    headers: HeaderMap,
+) -> Response {
+    payload["model"] = serde_json::json!(translate::map_model_name(&req.model));
+    let payload = match state.upstream_request.value_body(payload) {
+        Ok(payload) => payload,
+        Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response(),
+    };
+    if payload
+        .get("stream")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        != req.stream
+    {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "upstream overrides must not change stream mode",
+        )
+            .into_response();
+    }
+    let prepared = match opencode::PreparedRequest::new(payload, &req.tools) {
+        Ok(prepared) => prepared,
+        Err(error) => return (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response(),
+    };
+    debug!(
+        orphan_outputs = prepared.changes.orphan_outputs,
+        schema_refs = prepared.changes.schema_refs,
+        tool_fields = prepared.changes.tool_fields,
+        "OpenCode Go normalization"
+    );
+    let session = match headers.get("x-opencode-session") {
+        Some(header) => match header
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+        {
+            Some(session) => session.to_owned(),
+            None => {
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "x-opencode-session must be 1 to 256 ASCII bytes",
+                )
+                    .into_response()
+            }
+        },
+        None => state.opencode_sessions.session_for_request(
+            prepared
+                .payload
+                .get("previous_response_id")
+                .and_then(serde_json::Value::as_str),
+        ),
+    };
+    let url = format!("{}responses", join_base(&state.upstream));
+    let mut builder = state
+        .client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header(
+            "Accept",
+            if req.stream {
+                "text/event-stream"
+            } else {
+                "application/json"
+            },
+        )
+        .header(
+            "User-Agent",
+            format!("codex-relay/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .header("x-opencode-session", &session);
+    if !state.api_key.is_empty() {
+        builder = builder.bearer_auth(state.api_key.as_str());
+    }
+    for name in ["OpenAI-Beta", "OpenAI-Organization", "OpenAI-Project"] {
+        if let Some(value) = headers.get(name) {
+            builder = builder.header(name, value);
+        }
+    }
+    let builder = builder.json(&prepared.payload);
+    if req.stream {
+        opencode::forward_stream(
+            builder,
+            prepared.tools,
+            req.model,
+            state.opencode_sessions,
+            session,
+        )
+    } else {
+        opencode::forward_json(
+            builder,
+            prepared.tools,
+            &req.model,
+            &state.opencode_sessions,
+            &session,
+        )
+        .await
+    }
 }
 
 async fn handle_responses_inner(
@@ -848,6 +1128,7 @@ async fn handle_responses_inner(
     authorization: Option<String>,
     bifrost_headers: HeaderMap,
     codex_thread_id: Option<uuid::Uuid>,
+    mut trace: timing::RequestTrace,
 ) -> Response {
     if let Err(message) = translate::validate_unique_chat_tool_names(&req.tools) {
         return (StatusCode::UNPROCESSABLE_ENTITY, message).into_response();
@@ -868,7 +1149,13 @@ async fn handle_responses_inner(
     let model = req.model.clone();
     let namespace_tools = translate::namespace_tool_map(&req.tools);
     let custom_tools = translate::custom_tool_map(&req.tools);
-    let mut chat_req = translate::to_chat_request(&req, history, &state.sessions);
+    let mut chat_req = translate::to_chat_request_with_upstream(
+        &req,
+        history,
+        &state.sessions,
+        state.upstream.host_str(),
+    );
+    trace.mark_translated();
     debug!(
         "→ upstream tools={}",
         summarize_debug_names(chat_tool_debug_names(&chat_req.tools))
@@ -896,6 +1183,7 @@ async fn handle_responses_inner(
             model,
             corpus: state.corpus,
             previous_response_id,
+            trace,
         })
         .into_response()
     } else {
@@ -903,13 +1191,16 @@ async fn handle_responses_inner(
         handle_blocking(
             state,
             chat_req,
-            url,
-            model,
-            namespace_tools,
-            custom_tools,
-            previous_response_id,
-            authorization,
-            bifrost_headers,
+            BlockingCallParams {
+                url,
+                model,
+                namespace_tools,
+                custom_tools,
+                previous_response_id,
+                authorization,
+                bifrost_headers,
+                trace,
+            },
         )
         .await
     }
@@ -1206,9 +1497,9 @@ fn parse_spawn_agent_call(call: &serde_json::Value) -> Option<SpawnAgentCall> {
     })
 }
 
-async fn handle_blocking(
-    state: AppState,
-    chat_req: types::ChatRequest,
+/// Tail parameters of the blocking upstream call, bundled to keep
+/// `handle_blocking`'s signature manageable.
+struct BlockingCallParams {
     url: String,
     model: String,
     namespace_tools: translate::NamespaceToolMap,
@@ -1216,7 +1507,24 @@ async fn handle_blocking(
     previous_response_id: Option<String>,
     authorization: Option<String>,
     bifrost_headers: HeaderMap,
+    trace: timing::RequestTrace,
+}
+
+async fn handle_blocking(
+    state: AppState,
+    chat_req: types::ChatRequest,
+    params: BlockingCallParams,
 ) -> Response {
+    let BlockingCallParams {
+        url,
+        model,
+        namespace_tools,
+        custom_tools,
+        previous_response_id,
+        authorization,
+        bifrost_headers,
+        mut trace,
+    } = params;
     let mut builder = state
         .client
         .post(&url)
@@ -1239,7 +1547,9 @@ async fn handle_blocking(
     let allowed_tool_names =
         translate::allowed_upstream_tool_names(&chat_req.tools, &upstream_body);
 
-    match builder.json(&upstream_body).send().await {
+    let builder = builder.json(&upstream_body);
+    trace.mark(timing::Phase::UpstreamSent);
+    match builder.send().await {
         Err(e) => {
             error!("upstream error: {e}");
             (StatusCode::BAD_GATEWAY, e.to_string()).into_response()
@@ -1255,6 +1565,7 @@ async fn handle_blocking(
                 .into_response()
         }
         Ok(r) => {
+            trace.mark(timing::Phase::UpstreamHeaders);
             let value = match r.json::<serde_json::Value>().await {
                 Ok(value) => value,
                 Err(e) => {
@@ -1270,11 +1581,13 @@ async fn handle_blocking(
                     .unwrap_or("upstream returned an error")
                     .to_string();
                 error!("upstream response error: {message}");
+                trace.finish("blocking-error", false);
                 return (StatusCode::BAD_GATEWAY, message).into_response();
             }
             match serde_json::from_value::<ChatResponse>(value) {
                 Err(e) => {
                     error!("parse error: {e}");
+                    trace.finish("blocking-error", false);
                     (StatusCode::BAD_GATEWAY, e.to_string()).into_response()
                 }
                 Ok(chat_resp) => {
@@ -1282,6 +1595,9 @@ async fn handle_blocking(
                         "← upstream function_calls={}",
                         summarize_debug_names(chat_response_tool_call_debug_names(&chat_resp))
                     );
+                    if let Some(usage) = &chat_resp.usage {
+                        trace.record_usage(usage.prompt_tokens, usage.completion_tokens);
+                    }
                     let response_id = state.sessions.new_id();
                     let (resp, assistant_messages) =
                         if namespace_tools.is_empty() && custom_tools.is_empty() {
@@ -1315,6 +1631,7 @@ async fn handle_blocking(
                         &allowed_tool_names,
                     ) {
                         warn!("rejecting invalid upstream tool calls: {message}");
+                        trace.finish(&response_id, false);
                         return (StatusCode::BAD_GATEWAY, message).into_response();
                     }
 
@@ -1332,7 +1649,7 @@ async fn handle_blocking(
                         }
                     }
                     let mut full_history = chat_req.messages;
-                    full_history.extend(assistant_messages);
+                    full_history.extend(assistant_messages.iter().cloned());
                     if let Some(corpus) = &state.corpus {
                         corpus.record_turn(
                             previous_response_id.as_deref(),
@@ -1341,7 +1658,12 @@ async fn handle_blocking(
                             &full_history,
                         );
                     }
-                    state.sessions.save_with_id(response_id, full_history);
+                    let mut retained_history = chat_req.retained_messages;
+                    retained_history.extend(assistant_messages);
+                    state
+                        .sessions
+                        .save_with_id(response_id.clone(), retained_history);
+                    trace.finish(&response_id, true);
                     Json(resp).into_response()
                 }
             }
@@ -1956,7 +2278,7 @@ mod tests {
 
     #[test]
     fn test_estimate_model_properties_deepseek() {
-        let props = estimate_model_properties("deepseek-v4-pro");
+        let props = estimate_model_properties("deepseek-v4-pro", None);
         assert_eq!(props.context_window, 262_144);
         assert_eq!(props.max_context_window, 1_048_576);
         assert!(props.supports_reasoning_summaries);
@@ -1965,13 +2287,13 @@ mod tests {
 
     #[test]
     fn test_estimate_model_properties_deepseek_r1() {
-        let props = estimate_model_properties("deepseek-r1");
+        let props = estimate_model_properties("deepseek-r1", None);
         assert!(props.supports_reasoning_summaries);
     }
 
     #[test]
     fn test_estimate_model_properties_unknown() {
-        let props = estimate_model_properties("some-unknown-model");
+        let props = estimate_model_properties("some-unknown-model", None);
         assert_eq!(props.context_window, 128_000);
         assert_eq!(props.max_context_window, 128_000);
         assert!(!props.supports_reasoning_summaries);
@@ -1979,10 +2301,264 @@ mod tests {
     }
 
     #[test]
+    fn upstream_context_metadata_overrides_the_heuristic() {
+        // Regression: Mistral reports `max_context_length: 1048576` for
+        // zai-glm-5-3-flash, but the generated catalog used to carry the
+        // heuristic default of 128000. Codex then clamped "context left" to
+        // 0% once the real prompt outgrew the invented window.
+        let props = estimate_model_properties("zai-glm-5-3-flash", Some(1_048_576));
+        assert_eq!(props.context_window, 1_048_576);
+        assert_eq!(props.max_context_window, 1_048_576);
+    }
+
+    #[test]
+    fn upstream_context_larger_than_u32_is_rejected() {
+        // A nonsensical upstream value must not overflow the catalog's u32.
+        let props = estimate_model_properties("zai-glm-5-3-flash", Some(u64::from(u32::MAX) + 1));
+        assert_eq!(props.context_window, 128_000);
+        assert_eq!(props.max_context_window, 128_000);
+    }
+
+    #[test]
+    fn upstream_context_length_field_shapes() {
+        // DeepSeek shape (api.deepseek.com/v1/models): `context_window`, with
+        // no `context_length` or `max_context_length` at all. Missing this
+        // spelling left DeepSeek on the heuristic 262144 while the model really
+        // serves 1048576.
+        assert_eq!(
+            upstream_context_length(&json!({
+                "id": "deepseek-flash",
+                "object": "model",
+                "owned_by": "deepseek",
+                "context_window": 1_048_576,
+                "max_output_tokens": 393_216
+            })),
+            Some(1_048_576)
+        );
+        // vLLM shape.
+        assert_eq!(
+            upstream_context_length(&json!({"max_model_len": 32_768})),
+            Some(32_768)
+        );
+        // llama.cpp shape.
+        assert_eq!(
+            upstream_context_length(&json!({"n_ctx": 8_192})),
+            Some(8_192)
+        );
+        // Mistral shape.
+        assert_eq!(
+            upstream_context_length(&json!({"max_context_length": 1_048_576})),
+            Some(1_048_576)
+        );
+        // OpenRouter shape.
+        assert_eq!(
+            upstream_context_length(&json!({"context_length": 65_536})),
+            Some(65_536)
+        );
+        // max_context_length wins when a provider reports both.
+        assert_eq!(
+            upstream_context_length(&json!({"max_context_length": 8_192, "context_length": 4_096})),
+            Some(8_192)
+        );
+        // Unusable values degrade to unknown, never to a fabricated window.
+        assert_eq!(upstream_context_length(&json!({})), None);
+        assert_eq!(
+            upstream_context_length(&json!({"max_context_length": null})),
+            None
+        );
+        assert_eq!(
+            upstream_context_length(&json!({"max_context_length": 0})),
+            None
+        );
+        assert_eq!(
+            upstream_context_length(&json!({"max_context_length": "1m"})),
+            None
+        );
+        assert_eq!(
+            upstream_context_length(&json!({"max_context_length": 1.5})),
+            None
+        );
+    }
+
+    #[test]
+    fn upstream_models_from_response_parses_both_list_shapes() {
+        let legacy = json!({"data": [
+            {"id": "zai-glm-5-3-flash", "max_context_length": 1_048_576},
+            {"id": "mistral-large", "max_context_length": 131_072}
+        ]});
+        let models = upstream_models_from_response(&legacy);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "zai-glm-5-3-flash");
+        assert_eq!(models[0].max_context_length, Some(1_048_576));
+
+        let codex_style = json!({"models": [{"id": "plain-model"}]});
+        let models = upstream_models_from_response(&codex_style);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "plain-model");
+        assert_eq!(models[0].max_context_length, None);
+
+        // Entries without an id and unusable bodies yield nothing usable.
+        assert!(upstream_models_from_response(&json!({"data": [{"name": "no-id"}]})).is_empty());
+        assert!(upstream_models_from_response(&json!({"error": "denied"})).is_empty());
+    }
+
+    #[test]
+    fn catalog_generation_uses_upstream_context_metadata() {
+        // Regression for the "Context 0% left" display: the generated catalog
+        // entry must carry the provider-reported window, not the heuristic.
+        let bundled = serde_json::json!({
+            "models": [{
+                "slug": "codex-template",
+                "display_name": "Codex Template",
+                "visibility": "list",
+                "context_window": 272_000,
+                "max_context_window": 872_000,
+                "effective_context_window_percent": 95
+            }]
+        });
+
+        let catalog = build_model_catalog(
+            bundled,
+            &[
+                UpstreamModelInfo {
+                    id: "zai-glm-5-3-flash".into(),
+                    max_context_length: Some(1_048_576),
+                },
+                // No context metadata reported: heuristic fallback, unchanged.
+                UpstreamModelInfo {
+                    id: "zai-glm-5-3-mini".into(),
+                    max_context_length: None,
+                },
+            ],
+            Some("codex-template"),
+            "mistral",
+        )
+        .unwrap();
+        let models = catalog["models"].as_array().unwrap();
+
+        let glm = models
+            .iter()
+            .find(|m| m["slug"] == "zai-glm-5-3-flash")
+            .unwrap();
+        assert_eq!(glm["context_window"], 1_048_576);
+        assert_eq!(glm["max_context_window"], 1_048_576);
+        // Template-inherited fields survive.
+        assert_eq!(glm["effective_context_window_percent"], 95);
+
+        let unknown = models
+            .iter()
+            .find(|m| m["slug"] == "zai-glm-5-3-mini")
+            .unwrap();
+        assert_eq!(unknown["context_window"], 128_000);
+        assert_eq!(unknown["max_context_window"], 128_000);
+
+        // The bundled template itself is preserved untouched.
+        let template = models
+            .iter()
+            .find(|m| m["slug"] == "codex-template")
+            .unwrap();
+        assert_eq!(template["context_window"], 272_000);
+    }
+
+    #[test]
     fn test_toml_string_quotes_untrusted_model_ids() {
         assert_eq!(
             toml_string("model\"\nnotify = [\"bad\"]").unwrap(),
             "\"model\\\"\\nnotify = [\\\"bad\\\"]\""
+        );
+    }
+
+    #[test]
+    fn local_relay_base_url_respects_configured_port() {
+        // Regression: --print-config used to emit the upstream API URL as
+        // base_url, so Codex called e.g. https://api.mistral.ai/v1/responses
+        // directly and got HTTP 404. It must dial the relay listener instead,
+        // on the configured bind address and port.
+        assert_eq!(
+            local_relay_base_url("127.0.0.1".parse().unwrap(), 4449),
+            "http://127.0.0.1:4449/v1"
+        );
+        assert_eq!(
+            local_relay_base_url("127.0.0.1".parse().unwrap(), 4444),
+            "http://127.0.0.1:4444/v1"
+        );
+    }
+
+    #[test]
+    fn local_relay_base_url_maps_unspecified_bind_to_loopback() {
+        // 0.0.0.0 and :: are listener wildcards, not dialable destinations.
+        assert_eq!(
+            local_relay_base_url("0.0.0.0".parse().unwrap(), 4449),
+            "http://127.0.0.1:4449/v1"
+        );
+        assert_eq!(
+            local_relay_base_url("::".parse().unwrap(), 4449),
+            "http://[::1]:4449/v1"
+        );
+        assert_eq!(
+            local_relay_base_url("::1".parse().unwrap(), 4444),
+            "http://[::1]:4444/v1"
+        );
+    }
+
+    #[test]
+    fn config_snippet_points_base_url_at_the_relay_not_the_upstream() {
+        let snippet = format_codex_config_snippet(
+            "mistral",
+            Some("zai-glm-5-3-flash"),
+            None,
+            "http://127.0.0.1:4449/v1",
+        )
+        .unwrap();
+
+        assert!(
+            snippet.contains("base_url = \"http://127.0.0.1:4449/v1\""),
+            "{snippet}"
+        );
+        assert!(!snippet.contains("api.mistral.ai"), "{snippet}");
+        assert!(snippet.contains("wire_api = \"responses\""), "{snippet}");
+        assert!(
+            snippet.contains("env_key = \"MISTRAL_API_KEY\""),
+            "{snippet}"
+        );
+        assert!(
+            snippet.contains("#   --model-catalog ~/.codex/codex-relay-models.json"),
+            "{snippet}"
+        );
+        // The snippet now dials the relay, so it must say the relay has to be
+        // up first, and that the env var is only a Codex-side precondition.
+        assert!(
+            snippet.contains("The relay must already be running"),
+            "{snippet}"
+        );
+        assert!(snippet.contains("CODEX_RELAY_API_KEY"), "{snippet}");
+        assert!(
+            snippet.contains("replace the loopback address"),
+            "{snippet}"
+        );
+    }
+
+    #[test]
+    fn config_snippet_embeds_model_and_catalog_when_available() {
+        let snippet = format_codex_config_snippet(
+            "mistral",
+            Some("zai-glm-5-3-flash"),
+            Some("/home/user/.codex/codex-relay-models.json"),
+            "http://127.0.0.1:4444/v1",
+        )
+        .unwrap();
+
+        assert!(
+            snippet.contains("model = \"zai-glm-5-3-flash\""),
+            "{snippet}"
+        );
+        assert!(
+            snippet.contains("model_catalog_json = \"/home/user/.codex/codex-relay-models.json\""),
+            "{snippet}"
+        );
+        assert!(
+            !snippet.contains("--model-catalog"),
+            "the rerun hint must disappear once the catalog is written: {snippet}"
         );
     }
 
@@ -2023,7 +2599,10 @@ mod tests {
 
         let catalog = build_model_catalog(
             bundled,
-            &["deepseek-r1".into()],
+            &[UpstreamModelInfo {
+                id: "deepseek-r1".into(),
+                max_context_length: None,
+            }],
             Some("codex-template"),
             "provider",
         )
@@ -2072,7 +2651,10 @@ mod tests {
 
         let catalog = build_model_catalog(
             bundled,
-            &["same-model".into()],
+            &[UpstreamModelInfo {
+                id: "same-model".into(),
+                max_context_length: None,
+            }],
             Some("same-model"),
             "provider",
         )
@@ -2094,8 +2676,16 @@ mod tests {
             "slug": "known",
             "visibility": "list"
         }]});
-        let error = build_model_catalog(bundled, &["upstream".into()], Some("missing"), "provider")
-            .unwrap_err();
+        let error = build_model_catalog(
+            bundled,
+            &[UpstreamModelInfo {
+                id: "upstream".into(),
+                max_context_length: None,
+            }],
+            Some("missing"),
+            "provider",
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("was not found"));
     }
 }
