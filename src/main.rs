@@ -846,19 +846,39 @@ async fn handle_models(State(state): State<AppState>) -> Response {
         }
     };
 
-    let list = upstream_body
-        .as_ref()
-        .and_then(|b| b.get("data").or_else(|| b.get("models")))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let revision = std::env::var("PULP_SOURCE_REVISION").ok();
+    Json(models_payload(upstream_body.as_ref(), revision.as_deref())).into_response()
+}
 
-    Json(serde_json::json!({
+fn models_payload(
+    body: Option<&serde_json::Value>,
+    selected_revision: Option<&str>,
+) -> serde_json::Value {
+    const GIT_REVISION_LENGTH: usize = 40;
+
+    let upstream_list = body
+        .and_then(|value| value.get("data").or_else(|| value.get("models")))
+        .and_then(serde_json::Value::as_array);
+    let list = upstream_list.cloned().unwrap_or_default();
+    let mut payload = serde_json::json!({
         "object": "list",
         "data": list.clone(),
         "models": list,
-    }))
-    .into_response()
+    });
+
+    // An immutable rollout identity is readiness, not a claim made by the
+    // legacy fallback list after a failed upstream read.
+    let revision = selected_revision.filter(|revision| {
+        upstream_list.is_some()
+            && revision.len() == GIT_REVISION_LENGTH
+            && revision
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    });
+    if let Some(revision) = revision {
+        payload["revision"] = serde_json::json!(revision);
+    }
+    payload
 }
 
 /// Catch-all: log unknown requests so we can see what Codex is sending.
@@ -1673,6 +1693,37 @@ async fn handle_blocking(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn managed_models_readiness_reports_only_selected_revision_on_upstream_success() {
+        let revision = "74a48b79fef6e60db0f3b074a0bbe68937cedb50";
+        let upstream = serde_json::json!({"data": [{"id": "selected-model"}]});
+        let good = super::models_payload(Some(&upstream), Some(revision));
+
+        assert_eq!(good["object"], "list");
+        assert_eq!(good["data"][0]["id"], "selected-model");
+        assert_eq!(good["models"], good["data"]);
+        assert_eq!(good["revision"], revision);
+
+        for selected in [
+            None,
+            Some("live"),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        ] {
+            let legacy = super::models_payload(Some(&upstream), selected);
+            assert_eq!(legacy["data"], good["data"]);
+            assert!(legacy.get("revision").is_none());
+        }
+
+        let failed = super::models_payload(None, Some(revision));
+        assert_eq!(failed["object"], "list");
+        assert_eq!(failed["data"], serde_json::json!([]));
+        assert!(failed.get("revision").is_none());
+
+        let malformed = serde_json::json!({"data": "not an array"});
+        let invalid = super::models_payload(Some(&malformed), Some(revision));
+        assert!(invalid.get("revision").is_none());
+    }
+
     use super::*;
     use serde_json::json;
 
