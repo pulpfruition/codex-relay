@@ -3271,6 +3271,124 @@ async fn raw_reasoning_survives_two_user_turns_and_multiple_tool_results() {
         && message["content"] == "C"));
 }
 
+#[tokio::test]
+async fn shared_reasoning_fixture_reaches_typed_responses_and_tool_continuations() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("fixtures/pulp-reasoning-wire.json")).unwrap();
+    assert_eq!(fixture["synthetic_only"], true);
+    let turns = fixture["chat_completions"]["turns"].as_array().unwrap();
+    let streams: Vec<String> = turns
+        .iter()
+        .flat_map(|turn| {
+            turn["requests"].as_array().unwrap().iter().map(|request| {
+                sse_from_chunks(request["stream_chunks"].as_array().unwrap().clone())
+            })
+        })
+        .collect();
+    let (upstream_port, bodies) = spawn_mock_upstream_with_responses(streams).await;
+    let upstream = format!("http://127.0.0.1:{upstream_port}/v1");
+    let history = InstructionHistoryDir::new();
+    let env = [
+        ("CODEX_RELAY_HISTORY_STORE", "disk"),
+        ("CODEX_RELAY_HISTORY_DIR", history.0.to_str().unwrap()),
+    ];
+    let mut relay = Relay::spawn_with_env(&upstream, &env);
+    let tools = json!([{"type":"function","name":"read_fixture","parameters":{"type":"object"}}]);
+    let mut previous: Option<String> = None;
+    let mut reasoning = Vec::new();
+    let mut answers = Vec::new();
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+
+    for (turn_index, turn) in turns.iter().enumerate() {
+        let follow = &turn["requests"][1]["messages"][1];
+        let call_id = follow["tool_call_id"].as_str().unwrap();
+        let tool_result = follow["content"].as_str().unwrap();
+        for input in [
+            json!(format!("synthetic user turn {}", turn_index + 1)),
+            json!([{"type":"function_call_output","call_id":call_id,"output":tool_result}]),
+        ] {
+            let mut request = json!({
+                "model":"deepseek-v4.1-flash","input":input,"tools":tools,
+                "reasoning":{"effort":"high"},"stream":true
+            });
+            if let Some(id) = &previous {
+                request["previous_response_id"] = json!(id);
+            }
+            let events = post_stream_events(&relay, request).await;
+            assert!(events.iter().all(|(event, _)| event != "response.failed"));
+            assert!(events
+                .iter()
+                .all(|(event, _)| event != "response.reasoning_summary_text.delta"));
+            reasoning.extend(
+                events
+                    .iter()
+                    .filter(|(event, _)| event == "response.reasoning_text.delta")
+                    .map(|(_, data)| data["delta"].as_str().unwrap().to_string()),
+            );
+            answers.extend(
+                events
+                    .iter()
+                    .filter(|(event, _)| event == "response.output_text.delta")
+                    .map(|(_, data)| data["delta"].as_str().unwrap().to_string()),
+            );
+            let response = events
+                .iter()
+                .find_map(|(event, data)| {
+                    (event == "response.completed").then_some(&data["response"])
+                })
+                .unwrap();
+            for item in response["output"].as_array().unwrap() {
+                if item["type"] == "reasoning" {
+                    assert_eq!(item["summary"], json!([]));
+                    assert_eq!(item["content"][0]["type"], "reasoning_text");
+                }
+                if item["type"] == "function_call" {
+                    calls.push(item["call_id"].as_str().unwrap().to_string());
+                }
+            }
+            previous = Some(response["id"].as_str().unwrap().to_string());
+        }
+        results.push(tool_result.to_string());
+        if turn_index == 0 {
+            // A fresh relay process must restore the completed first user turn
+            // and its provider reasoning from the persistent history store.
+            drop(relay);
+            relay = Relay::spawn_with_env(&upstream, &env);
+        }
+    }
+
+    assert_eq!(json!(reasoning), fixture["expected"]["reasoning"]);
+    assert_eq!(json!(answers), fixture["expected"]["answers"]);
+    assert_eq!(json!(calls), fixture["expected"]["tool_calls"]);
+    assert_eq!(json!(results), fixture["expected"]["tool_results"]);
+    let requests = bodies.lock().unwrap();
+    let resumed = requests[2]["messages"].as_array().unwrap();
+    assert!(resumed.iter().any(|message| message["role"] == "assistant"
+        && message["content"] == fixture["expected"]["answers"][0]
+        && message["reasoning_content"] == fixture["expected"]["reasoning"][1]));
+    for (index, turn) in turns.iter().enumerate() {
+        let messages = requests[index * 2 + 1]["messages"].as_array().unwrap();
+        let expected_assistant = &turn["requests"][1]["messages"][0];
+        let expected_id = &turn["requests"][1]["messages"][1]["tool_call_id"];
+        let assistant = messages
+            .iter()
+            .find(|message| {
+                message["role"] == "assistant"
+                    && message["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| calls.iter().any(|call| call["id"] == *expected_id))
+            })
+            .unwrap();
+        assert_eq!(
+            assistant["reasoning_content"],
+            expected_assistant["reasoning_content"]
+        );
+        assert!(messages.iter().any(|message| message["role"] == "tool"
+            && message["tool_call_id"] == turn["requests"][1]["messages"][1]["tool_call_id"]));
+    }
+}
+
 /// Mistral-hosted GLM returns `content` as structured blocks in blocking
 /// (`stream: false`) responses too. `ChatMessage::text_content()` returns ""
 /// for a non-string `content`, so before normalization the relay emitted an

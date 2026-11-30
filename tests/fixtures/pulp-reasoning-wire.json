@@ -1,0 +1,81 @@
+{
+  "fixture": "deepseek-reasoning-receiving-v2",
+  "synthetic_only": true,
+  "note": "Provider-shaped synthetic events only. No credentials or private/model reasoning. DeepSeek Responses does not generate a separate reasoning summary, so none is invented.",
+  "expected": {
+    "reasoning": ["R1: inspect alpha.", "R1b: compare alpha with beta.", "R2: confirm beta."],
+    "answers": ["Alpha is not beta.", "The second check confirms beta."],
+    "tool_calls": ["call-a", "call-b"],
+    "tool_results": ["alpha", "beta"],
+    "summary": null,
+    "resume_keeps_turn_1": true
+  },
+  "chat_completions": {
+    "model": "deepseek-flash",
+    "thinking": {"type": "enabled"},
+    "turns": [
+      {"turn_id":"turn-1", "requests":[
+        {"messages":[{"role":"user","content":"Compare a.txt and b.txt."}], "stream_chunks":[
+          {"choices":[{"delta":{"reasoning_content":"R1: inspect alpha."},"finish_reason":null}]},
+          {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","type":"function","function":{"name":"read_fixture","arguments":"{\"path\":\"a.txt\"}"}}]},"finish_reason":"tool_calls"}]}
+        ]},
+        {"messages":[
+          {"role":"assistant","reasoning_content":"R1: inspect alpha.","content":null,"tool_calls":[{"id":"call-a","type":"function","function":{"name":"read_fixture","arguments":"{\"path\":\"a.txt\"}"}}]},
+          {"role":"tool","tool_call_id":"call-a","content":"alpha"}
+        ], "stream_chunks":[
+          {"choices":[{"delta":{"reasoning_content":"R1b: compare alpha with beta."},"finish_reason":null}]},
+          {"choices":[{"delta":{"content":"Alpha is not beta."},"finish_reason":"stop"}]}
+        ]}
+      ]},
+      {"turn_id":"turn-2", "requests":[
+        {"messages":[{"role":"user","content":"Confirm b.txt."}], "stream_chunks":[
+          {"choices":[{"delta":{"reasoning_content":"R2: confirm beta."},"finish_reason":null}]},
+          {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-b","type":"function","function":{"name":"read_fixture","arguments":"{\"path\":\"b.txt\"}"}}]},"finish_reason":"tool_calls"}]}
+        ]},
+        {"messages":[
+          {"role":"assistant","reasoning_content":"R2: confirm beta.","content":null,"tool_calls":[{"id":"call-b","type":"function","function":{"name":"read_fixture","arguments":"{\"path\":\"b.txt\"}"}}]},
+          {"role":"tool","tool_call_id":"call-b","content":"beta"}
+        ], "stream_chunks":[
+          {"choices":[{"delta":{"content":"The second check confirms beta."},"finish_reason":"stop"}]}
+        ]}
+      ]}
+    ]
+  },
+  "responses": {
+    "model": "deepseek-flash",
+    "reasoning": {"effort":"high"},
+    "turns": [
+      {"turn_id":"turn-1", "requests":[
+        {"input":[{"role":"user","content":"Compare a.txt and b.txt."}], "sse":[
+          {"event":"response.reasoning_text.delta","data":{"type":"response.reasoning_text.delta","item_id":"reason-1","output_index":0,"content_index":0,"delta":"R1: inspect alpha.","sequence_number":1}},
+          {"event":"response.output_item.added","data":{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc-a","call_id":"call-a","name":"read_fixture","arguments":""},"sequence_number":2}},
+          {"event":"response.function_call_arguments.delta","data":{"type":"response.function_call_arguments.delta","item_id":"fc-a","output_index":1,"delta":"{\"path\":\"a.txt\"}","sequence_number":3}},
+          {"event":"response.function_call_arguments.done","data":{"type":"response.function_call_arguments.done","item_id":"fc-a","output_index":1,"arguments":"{\"path\":\"a.txt\"}","sequence_number":4}},
+          {"event":"response.output_item.done","data":{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc-a","call_id":"call-a","name":"read_fixture","arguments":"{\"path\":\"a.txt\"}"},"sequence_number":5}}
+        ]},
+        {"input":[{"type":"function_call_output","call_id":"call-a","output":"alpha"}], "sse":[
+          {"event":"response.reasoning_text.delta","data":{"type":"response.reasoning_text.delta","item_id":"reason-1b","output_index":0,"content_index":0,"delta":"R1b: compare alpha with beta.","sequence_number":6}},
+          {"event":"response.output_text.delta","data":{"type":"response.output_text.delta","item_id":"message-1","output_index":1,"content_index":0,"delta":"Alpha is not beta.","sequence_number":7}},
+          {"event":"response.completed","data":{"type":"response.completed","sequence_number":8}}
+        ]}
+      ]},
+      {"turn_id":"turn-2", "requests":[
+        {"input":[{"role":"user","content":"Confirm b.txt."}], "sse":[
+          {"event":"response.reasoning_text.delta","data":{"type":"response.reasoning_text.delta","item_id":"reason-2","output_index":0,"content_index":0,"delta":"R2: confirm beta.","sequence_number":1}},
+          {"event":"response.output_item.added","data":{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc-b","call_id":"call-b","name":"read_fixture","arguments":""},"sequence_number":2}},
+          {"event":"response.function_call_arguments.delta","data":{"type":"response.function_call_arguments.delta","item_id":"fc-b","output_index":1,"delta":"{\"path\":\"b.txt\"}","sequence_number":3}},
+          {"event":"response.function_call_arguments.done","data":{"type":"response.function_call_arguments.done","item_id":"fc-b","output_index":1,"arguments":"{\"path\":\"b.txt\"}","sequence_number":4}},
+          {"event":"response.output_item.done","data":{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc-b","call_id":"call-b","name":"read_fixture","arguments":"{\"path\":\"b.txt\"}"},"sequence_number":5}}
+        ]},
+        {"input":[{"type":"function_call_output","call_id":"call-b","output":"beta"}], "sse":[
+          {"event":"response.output_text.delta","data":{"type":"response.output_text.delta","item_id":"message-2","output_index":1,"content_index":0,"delta":"The second check confirms beta.","sequence_number":6}},
+          {"event":"response.completed","data":{"type":"response.completed","sequence_number":7}}
+        ]}
+      ]}
+    ]
+  },
+  "optional_summary_channel": {
+    "provider_event": null,
+    "rule": "If a different provider offers a typed summary, transport it as its own item/stream; do not synthesize one from reasoning_text or output_text."
+  }
+}
