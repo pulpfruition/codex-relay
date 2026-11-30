@@ -948,7 +948,8 @@ pub fn from_chat_response_with_tool_maps(
         output.push(json!({
             "type": "reasoning",
             "id": format!("rs_{}", uuid::Uuid::new_v4().simple()),
-            "summary": [{"type": "summary_text", "text": reasoning}]
+            "summary": [],
+            "content": [{"type": "reasoning_text", "text": reasoning}]
         }));
     }
 

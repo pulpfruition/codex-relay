@@ -454,7 +454,7 @@ async fn dsml_leak_streaming_heals_into_function_call_events() {
     assert!(
         events
             .iter()
-            .all(|(event, _)| event != "response.reasoning_summary_text.delta"),
+            .all(|(event, _)| event != "response.reasoning_text.delta"),
         "think-like text inside DSML arguments is tool data, not reasoning"
     );
     assert!(fc_done["call_id"]
@@ -1754,7 +1754,7 @@ async fn think_tags_leaked_into_content_are_routed_to_reasoning() {
         .collect();
     let reasoning: String = events
         .iter()
-        .filter(|(event, _)| event == "response.reasoning_summary_text.delta")
+        .filter(|(event, _)| event == "response.reasoning_text.delta")
         .filter_map(|(_, data)| data["delta"].as_str())
         .collect();
 
@@ -1801,7 +1801,7 @@ async fn blocking_think_tags_are_exposed_and_persisted_as_reasoning() {
         .await
         .expect("first blocking response json");
     assert_eq!(first["output"][0]["type"], "reasoning");
-    assert_eq!(first["output"][0]["summary"][0]["text"], "secret");
+    assert_eq!(first["output"][0]["content"][0]["text"], "secret");
     assert_eq!(first["output"][1]["content"][0]["text"], "answer");
 
     client
@@ -1852,9 +1852,7 @@ async fn issue_26_streaming_reasoning_alias_field_emits_reasoning_events() {
 
     let deltas: Vec<&Value> = events
         .iter()
-        .filter_map(|(event, data)| {
-            (event == "response.reasoning_summary_text.delta").then_some(data)
-        })
+        .filter_map(|(event, data)| (event == "response.reasoning_text.delta").then_some(data))
         .collect();
     assert_eq!(deltas.len(), 2);
     assert_eq!(deltas[0]["delta"], "alias ");
@@ -1866,8 +1864,8 @@ async fn issue_26_streaming_reasoning_alias_field_emits_reasoning_events() {
         .expect("response.completed");
     assert_eq!(completed["response"]["output"][0]["type"], "reasoning");
     assert_eq!(
-        completed["response"]["output"][0]["summary"],
-        json!([{"type": "summary_text", "text": "alias path"}])
+        completed["response"]["output"][0]["content"],
+        json!([{"type": "reasoning_text", "text": "alias path"}])
     );
 }
 
@@ -1907,9 +1905,7 @@ async fn issue_26_streaming_reasoning_content_emits_responses_reasoning_events()
 
     let deltas: Vec<&Value> = events
         .iter()
-        .filter_map(|(event, data)| {
-            (event == "response.reasoning_summary_text.delta").then_some(data)
-        })
+        .filter_map(|(event, data)| (event == "response.reasoning_text.delta").then_some(data))
         .collect();
     assert_eq!(deltas.len(), 2);
     assert_eq!(deltas[0]["delta"], "think ");
@@ -1917,7 +1913,7 @@ async fn issue_26_streaming_reasoning_content_emits_responses_reasoning_events()
     for delta in deltas {
         assert_eq!(delta["item_id"], reasoning_item_id);
         assert_eq!(delta["output_index"], 0);
-        assert_eq!(delta["summary_index"], 0);
+        assert_eq!(delta["content_index"], 0);
     }
 
     let reasoning_done = events
@@ -1929,8 +1925,8 @@ async fn issue_26_streaming_reasoning_content_emits_responses_reasoning_events()
         .expect("reasoning output_item.done");
     assert_eq!(reasoning_done["output_index"], 0);
     assert_eq!(
-        reasoning_done["item"]["summary"],
-        json!([{"type": "summary_text", "text": "think through it"}])
+        reasoning_done["item"]["content"],
+        json!([{"type": "reasoning_text", "text": "think through it"}])
     );
 
     let message_added = events
@@ -1948,8 +1944,8 @@ async fn issue_26_streaming_reasoning_content_emits_responses_reasoning_events()
         .expect("response.completed");
     assert_eq!(completed["response"]["output"][0]["type"], "reasoning");
     assert_eq!(
-        completed["response"]["output"][0]["summary"],
-        json!([{"type": "summary_text", "text": "think through it"}])
+        completed["response"]["output"][0]["content"],
+        json!([{"type": "reasoning_text", "text": "think through it"}])
     );
     assert_eq!(completed["response"]["output"][1]["type"], "message");
     assert_eq!(
@@ -2896,7 +2892,7 @@ async fn mistral_structured_content_stream_separates_thinking_and_text() {
 
     let reasoning: String = events
         .iter()
-        .filter(|(event, _)| event == "response.reasoning_summary_text.delta")
+        .filter(|(event, _)| event == "response.reasoning_text.delta")
         .filter_map(|(_, data)| data["delta"].as_str())
         .collect();
     assert_eq!(
@@ -2914,7 +2910,7 @@ async fn mistral_structured_content_stream_separates_thinking_and_text() {
     // Thinking precedes the answer in the emitted event order.
     let first_reasoning = events
         .iter()
-        .position(|(event, _)| event == "response.reasoning_summary_text.delta")
+        .position(|(event, _)| event == "response.reasoning_text.delta")
         .expect("reasoning delta event");
     let first_text = events
         .iter()
@@ -2928,7 +2924,7 @@ async fn mistral_structured_content_stream_separates_thinking_and_text() {
         .expect("response.completed");
     assert_eq!(completed["response"]["output"][0]["type"], "reasoning");
     assert_eq!(
-        completed["response"]["output"][0]["summary"][0]["text"],
+        completed["response"]["output"][0]["content"][0]["text"],
         "The user greets"
     );
     assert_eq!(completed["response"]["output"][1]["type"], "message");
@@ -2960,7 +2956,7 @@ async fn mistral_mixed_content_delta_maps_both_channels_in_order() {
 
     let reasoning: String = events
         .iter()
-        .filter(|(event, _)| event == "response.reasoning_summary_text.delta")
+        .filter(|(event, _)| event == "response.reasoning_text.delta")
         .filter_map(|(_, data)| data["delta"].as_str())
         .collect();
     assert_eq!(reasoning, "hmm");
@@ -2972,7 +2968,7 @@ async fn mistral_mixed_content_delta_maps_both_channels_in_order() {
     assert_eq!(text, "answer");
     let first_reasoning = events
         .iter()
-        .position(|(event, _)| event == "response.reasoning_summary_text.delta")
+        .position(|(event, _)| event == "response.reasoning_text.delta")
         .expect("reasoning delta event");
     let first_text = events
         .iter()
@@ -3010,7 +3006,7 @@ async fn mistral_structured_content_stream_keeps_tool_calls_and_string_deltas() 
 
     let reasoning: String = events
         .iter()
-        .filter(|(event, _)| event == "response.reasoning_summary_text.delta")
+        .filter(|(event, _)| event == "response.reasoning_text.delta")
         .filter_map(|(_, data)| data["delta"].as_str())
         .collect();
     assert_eq!(reasoning, "need a shell");
@@ -3080,7 +3076,7 @@ async fn mistral_two_turn_history_replays_reasoning_and_tool_calls() {
         .iter()
         .find(|item| item["type"] == "reasoning")
         .map(|item| {
-            item["summary"][0]["text"]
+            item["content"][0]["text"]
                 .as_str()
                 .unwrap_or("")
                 .to_string()
@@ -3140,6 +3136,141 @@ async fn mistral_two_turn_history_replays_reasoning_and_tool_calls() {
     assert_eq!(tool_msg["content"], "a.txt\nb.txt");
 }
 
+#[tokio::test]
+async fn raw_reasoning_survives_two_user_turns_and_multiple_tool_results() {
+    let responses = vec![
+        sse_from_chunks(vec![
+            json!({"choices":[{"delta":{"reasoning_content":"first "}}]}),
+            json!({"choices":[{"delta":{"reasoning_content":"step"}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"call_a","function":{"name":"shell","arguments":"{\"cmd\":\"a\"}"}},
+                {"index":1,"id":"call_b","function":{"name":"shell","arguments":"{\"cmd\":\"b\"}"}}
+            ]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ]),
+        sse_from_chunks(vec![
+            json!({"choices":[{"delta":{"reasoning_content":"second step"}}]}),
+            json!({"choices":[{"delta":{"content":"A and B"},"finish_reason":"stop"}]}),
+        ]),
+        sse_from_chunks(vec![
+            json!({"choices":[{"delta":{"reasoning_content":"third step"}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"id":"call_c","function":{"name":"shell","arguments":"{\"cmd\":\"c\"}"}}
+            ]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        ]),
+        sse_from_chunks(vec![
+            json!({"choices":[{"delta":{"reasoning_content":"fourth step"}}]}),
+            json!({"choices":[{"delta":{"content":"C"},"finish_reason":"stop"}]}),
+        ]),
+    ];
+    let (upstream_port, bodies) = spawn_mock_upstream_with_responses(responses).await;
+    let relay = Relay::spawn(&format!("http://127.0.0.1:{upstream_port}/v1"));
+    let tools = json!([{"type":"function","name":"shell","parameters":{"type":"object"}}]);
+    let mut previous: Option<String> = None;
+
+    for (input, expected_reasoning, expected_answer) in [
+        (json!("first user turn"), "first step", None),
+        (
+            json!([
+                {"type":"function_call_output","call_id":"call_a","output":"A"},
+                {"type":"function_call_output","call_id":"call_b","output":"B"}
+            ]),
+            "second step",
+            Some("A and B"),
+        ),
+        (json!("second user turn"), "third step", None),
+        (
+            json!([{"type":"function_call_output","call_id":"call_c","output":"C"}]),
+            "fourth step",
+            Some("C"),
+        ),
+    ] {
+        let mut request = json!({
+            "model":"deepseek-v4.1-flash", "input":input, "tools":tools,
+            "reasoning":{"effort":"high"}, "stream":true
+        });
+        if let Some(id) = previous.as_ref() {
+            request["previous_response_id"] = json!(id);
+        }
+        let events = post_stream_events(&relay, request).await;
+        assert!(events.iter().all(|(name, _)| name != "response.failed"));
+        assert!(events
+            .iter()
+            .all(|(name, _)| name != "response.reasoning_summary_text.delta"));
+        let reasoning: String = events
+            .iter()
+            .filter(|(name, _)| name == "response.reasoning_text.delta")
+            .filter_map(|(_, event)| event["delta"].as_str())
+            .collect();
+        assert_eq!(reasoning, expected_reasoning);
+        let completed = events
+            .iter()
+            .find_map(|(name, event)| (name == "response.completed").then_some(event))
+            .expect("completed turn");
+        let output = completed["response"]["output"].as_array().unwrap();
+        let item = output
+            .iter()
+            .find(|item| item["type"] == "reasoning")
+            .unwrap();
+        assert_eq!(item["summary"], json!([]));
+        assert_eq!(
+            item["content"],
+            json!([{"type":"reasoning_text","text":expected_reasoning}])
+        );
+        let reason_id = item["id"].as_str().unwrap();
+        assert!(events
+            .iter()
+            .filter(|(name, _)| name == "response.reasoning_text.delta")
+            .all(|(_, event)| event["item_id"] == reason_id && event["content_index"] == 0));
+        if let Some(answer) = expected_answer {
+            let message = output
+                .iter()
+                .find(|item| item["type"] == "message")
+                .unwrap();
+            assert_eq!(message["content"][0]["text"], answer);
+        }
+        previous = Some(completed["response"]["id"].as_str().unwrap().to_string());
+    }
+
+    let requests = bodies.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    let second = requests[1]["messages"].as_array().unwrap();
+    let first_assistant = second
+        .iter()
+        .find(|message| message["role"] == "assistant" && message["tool_calls"].is_array())
+        .unwrap();
+    assert_eq!(first_assistant["reasoning_content"], "first step");
+    assert_eq!(first_assistant["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        second
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .count(),
+        2
+    );
+    let third = requests[2]["messages"].as_array().unwrap();
+    let answer = third
+        .iter()
+        .find(|message| message["role"] == "assistant" && message["content"] == "A and B")
+        .unwrap();
+    assert_eq!(answer["reasoning_content"], "second step");
+    let fourth = requests[3]["messages"].as_array().unwrap();
+    let third_assistant = fourth
+        .iter()
+        .find(|message| {
+            message["role"] == "assistant"
+                && message["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| calls.iter().any(|call| call["id"] == "call_c"))
+        })
+        .unwrap();
+    assert_eq!(third_assistant["reasoning_content"], "third step");
+    assert!(fourth.iter().any(|message| message["role"] == "tool"
+        && message["tool_call_id"] == "call_c"
+        && message["content"] == "C"));
+}
+
 /// Mistral-hosted GLM returns `content` as structured blocks in blocking
 /// (`stream: false`) responses too. `ChatMessage::text_content()` returns ""
 /// for a non-string `content`, so before normalization the relay emitted an
@@ -3183,7 +3314,7 @@ fn blocking_structured_content_blocks_are_flattened() {
         .iter()
         .find(|item| item["type"] == "reasoning")
         .expect("thinking block must be surfaced as reasoning");
-    assert_eq!(reasoning["summary"][0]["text"], "weighing options");
+    assert_eq!(reasoning["content"][0]["text"], "weighing options");
 }
 
 /// The normalizer must not touch multimodal *input* part arrays, which are

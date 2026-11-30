@@ -351,7 +351,8 @@ pub fn translate_stream(
                                                         "item": {
                                                             "type": "reasoning",
                                                             "id": &reasoning_item_id,
-                                                            "summary": [{"type": "summary_text", "text": ""}]
+                                                            "summary": [],
+                                                            "content": []
                                                         }
                                                     }).to_string()));
                                                 idx
@@ -359,12 +360,12 @@ pub fn translate_stream(
                                         };
                                         accumulated_reasoning.push_str(rc);
                                         yield Ok(Event::default()
-                                            .event("response.reasoning_summary_text.delta")
+                                            .event("response.reasoning_text.delta")
                                             .data(json!({
-                                                "type": "response.reasoning_summary_text.delta",
+                                                "type": "response.reasoning_text.delta",
                                                 "item_id": &reasoning_item_id,
                                                 "output_index": output_index,
-                                                "summary_index": 0,
+                                                "content_index": 0,
                                                 "delta": rc
                                             }).to_string()));
                                     }
@@ -506,7 +507,8 @@ pub fn translate_stream(
                             "item": {
                                 "type": "reasoning",
                                 "id": &reasoning_item_id,
-                                "summary": [{"type": "summary_text", "text": ""}]
+                                "summary": [],
+                                "content": []
                             }
                         }).to_string()));
                     idx
@@ -514,12 +516,12 @@ pub fn translate_stream(
             };
             accumulated_reasoning.push_str(&think_tail.reasoning);
             yield Ok(Event::default()
-                .event("response.reasoning_summary_text.delta")
+                .event("response.reasoning_text.delta")
                 .data(json!({
-                    "type": "response.reasoning_summary_text.delta",
+                    "type": "response.reasoning_text.delta",
                     "item_id": &reasoning_item_id,
                     "output_index": output_index,
-                    "summary_index": 0,
+                    "content_index": 0,
                     "delta": &think_tail.reasoning
                 }).to_string()));
         }
@@ -599,7 +601,8 @@ pub fn translate_stream(
                     "item": {
                         "type": "reasoning",
                         "id": &reasoning_item_id,
-                        "summary": [{"type": "summary_text", "text": &accumulated_reasoning}]
+                        "summary": [],
+                        "content": [{"type": "reasoning_text", "text": &accumulated_reasoning}]
                     }
                 }).to_string()));
         }
@@ -794,7 +797,8 @@ pub fn translate_stream(
                 indexed_output_items.push((output_index, json!({
                     "type": "reasoning",
                     "id": &reasoning_item_id,
-                    "summary": [{"type": "summary_text", "text": &accumulated_reasoning}]
+                    "summary": [],
+                    "content": [{"type": "reasoning_text", "text": &accumulated_reasoning}]
                 })));
             }
             if let Some(output_index) = message_output_index {

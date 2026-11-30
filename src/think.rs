@@ -13,7 +13,7 @@
 //! Codex then renders the chain of thought as assistant text, and the markup
 //! is persisted into history and replayed upstream, where it teaches the model
 //! to keep producing it. This module splits the markup back out so thinking is
-//! emitted on the reasoning channel (`response.reasoning_summary_text.delta`)
+//! emitted on the reasoning channel (`response.reasoning_text.delta`)
 //! and never reaches the visible message.
 //!
 //! Some chat templates pre-fill the opening `<think>` into the prompt, so a
