@@ -833,7 +833,13 @@ async fn handle_responses(
         summarize_debug_names(response_tool_debug_names(&req.tools))
     );
 
-    handle_responses_inner(state, req, authorization, bifrost_headers).await
+    let codex_thread_id = headers
+        .get("thread-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| value.len() == 36)
+        .and_then(|value| uuid::Uuid::parse_str(value).ok());
+
+    handle_responses_inner(state, req, authorization, bifrost_headers, codex_thread_id).await
 }
 
 async fn handle_responses_inner(
@@ -841,6 +847,7 @@ async fn handle_responses_inner(
     mut req: ResponsesRequest,
     authorization: Option<String>,
     bifrost_headers: HeaderMap,
+    codex_thread_id: Option<uuid::Uuid>,
 ) -> Response {
     if let Err(message) = translate::validate_unique_chat_tool_names(&req.tools) {
         return (StatusCode::UNPROCESSABLE_ENTITY, message).into_response();
@@ -878,6 +885,7 @@ async fn handle_responses_inner(
             url,
             authorization: authorization.clone(),
             bifrost_headers: bifrost_headers.clone(),
+            codex_thread_id,
             chat_req,
             upstream_request: state.upstream_request,
             response_id,

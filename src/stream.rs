@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::{
     corpus::CorpusRecorder,
@@ -33,6 +33,7 @@ pub struct StreamArgs {
     pub url: String,
     pub authorization: Option<String>,
     pub bifrost_headers: HeaderMap,
+    pub codex_thread_id: Option<uuid::Uuid>,
     pub chat_req: ChatRequest,
     pub upstream_request: Arc<UpstreamRequestConfig>,
     pub response_id: String,
@@ -112,6 +113,7 @@ pub fn translate_stream(
         url,
         authorization,
         bifrost_headers,
+        codex_thread_id,
         chat_req,
         upstream_request,
         response_id,
@@ -155,7 +157,21 @@ pub fn translate_stream(
         let allowed_tool_names = allowed_upstream_tool_names(&chat_req.tools, &upstream_body);
 
         let upstream = match builder.json(&upstream_body).send().await {
-            Ok(r) if r.status().is_success() => r,
+            Ok(r) if r.status().is_success() => {
+                // Observe the exact gateway receipt, without forwarding native
+                // Codex identifiers (Bifrost would use them for key affinity).
+                if let Some(codex_thread_id) = codex_thread_id {
+                    if let Some(bifrost_request_id) = r
+                        .headers()
+                        .get("x-bifrost-request-id")
+                        .and_then(|value| value.to_str().ok())
+                        .filter(|value| value.len() == 36 && uuid::Uuid::parse_str(value).is_ok())
+                    {
+                        info!(%codex_thread_id, %bifrost_request_id, "bifrost_request_receipt");
+                    }
+                }
+                r
+            }
             Ok(r) => {
                 let status = r.status();
                 let body = r.text().await.unwrap_or_default();

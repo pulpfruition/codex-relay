@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const RELAY_BIN: &str = env!("CARGO_BIN_EXE_codex-relay");
@@ -760,10 +760,16 @@ async fn header_capture_upstream(
     state.0.lock().unwrap().push(headers);
 
     if body.get("stream").and_then(Value::as_bool) == Some(true) {
-        Response::builder()
+        let mut response = Response::builder()
             .header(header::CONTENT_TYPE, "text/event-stream")
-            .body(Body::from(default_ok_sse()))
-            .unwrap()
+            .header("x-request-id", "22222222-2222-4222-8222-222222222222");
+        if body.get("model").and_then(Value::as_str) != Some("fixture-missing-gateway-id") {
+            response = response.header(
+                "x-bifrost-request-id",
+                "11111111-1111-4111-8111-111111111111",
+            );
+        }
+        response.body(Body::from(default_ok_sse())).unwrap()
     } else {
         axum::Json(json!({
             "choices": [{"message": {"role": "assistant", "content": "OK"}}],
@@ -879,9 +885,90 @@ async fn forwards_scoped_bifrost_identity_headers_on_streaming_and_blocking_requ
     }
 }
 
+#[tokio::test]
+async fn observes_bifrost_receipt_without_forwarding_codex_thread_identity() {
+    let (upstream_port, captured) = spawn_header_capture_upstream().await;
+    let relay = Relay::spawn(&format!("http://127.0.0.1:{upstream_port}/v1"));
+    let client = reqwest::Client::new();
+    let thread = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let gateway = "11111111-1111-4111-8111-111111111111";
+    let provider = "22222222-2222-4222-8222-222222222222";
+
+    for (model, incoming_thread) in [
+        ("deepseek-v4.1-flash", thread),
+        ("fixture-missing-gateway-id", thread),
+        ("deepseek-v4.1-flash", "not-a-thread-uuid"),
+    ] {
+        let response = client
+            .post(relay.url("/v1/responses"))
+            .header("thread-id", incoming_thread)
+            .header("session-id", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+            .header("x-bf-agent-correlation-id", "not-forwarded")
+            .json(&json!({"model":model, "input":"hello", "stream":true}))
+            .send()
+            .await
+            .expect("streaming relay request");
+        assert!(response.status().is_success());
+        assert!(response.headers().get("x-bifrost-request-id").is_none());
+        let body = response.text().await.expect("stream body");
+        assert!(body.contains("response.completed"));
+        assert!(!body.contains(gateway));
+        assert!(!body.contains(thread));
+    }
+
+    let receipt = relay
+        .receipts
+        .recv_timeout(Duration::from_secs(3))
+        .expect("relay did not emit the joined receipt");
+    let receipt = strip_ansi_sequences(&receipt);
+    assert!(
+        receipt.contains(&format!("codex_thread_id={thread}")),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains(&format!("bifrost_request_id={gateway}")),
+        "{receipt}"
+    );
+    assert!(!receipt.contains(provider), "{receipt}");
+    assert!(matches!(
+        relay.receipts.recv_timeout(Duration::from_millis(250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+
+    let forwarded = captured.lock().unwrap();
+    assert_eq!(forwarded.len(), 3);
+    for request in forwarded.iter() {
+        for name in ["thread-id", "session-id", "x-bf-agent-correlation-id"] {
+            assert!(!request.contains_key(name), "{name} must remain local");
+        }
+    }
+}
+
+fn strip_ansi_sequences(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            output.push(ch);
+            continue;
+        }
+
+        if chars.peek() == Some(&'[') {
+            chars.next();
+            for code in chars.by_ref() {
+                if ('@'..='~').contains(&code) {
+                    break;
+                }
+            }
+        }
+    }
+    output
+}
+
 struct Relay {
     child: Child,
     port: u16,
+    receipts: mpsc::Receiver<String>,
 }
 
 impl Drop for Relay {
@@ -913,8 +1000,13 @@ impl Relay {
         }
         let mut child = command.spawn().expect("spawn codex-relay");
 
-        let port = Self::read_listening_port(&mut child);
-        let mut handle = Relay { child, port };
+        let (receipts_tx, receipts) = mpsc::channel();
+        let port = Self::read_listening_port(&mut child, receipts_tx);
+        let mut handle = Relay {
+            child,
+            port,
+            receipts,
+        };
         handle.wait_ready();
         handle
     }
@@ -924,9 +1016,8 @@ impl Relay {
     /// A background thread keeps draining stdout for the child's lifetime so the
     /// pipe never fills (which would block the relay) and stays open (closing it
     /// would kill the relay with SIGPIPE on its next log write).
-    fn read_listening_port(child: &mut Child) -> u16 {
+    fn read_listening_port(child: &mut Child, receipts: mpsc::Sender<String>) -> u16 {
         use std::io::{BufRead, BufReader};
-        use std::sync::mpsc;
         let stdout = child.stdout.take().expect("relay stdout");
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -938,6 +1029,9 @@ impl Relay {
                 match reader.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {}
+                }
+                if line.contains("bifrost_request_receipt") {
+                    let _ = receipts.send(line.clone());
                 }
                 if let Some(sender) = tx.as_ref() {
                     if let Some(rest) = line.split("listening on 127.0.0.1:").nth(1) {
