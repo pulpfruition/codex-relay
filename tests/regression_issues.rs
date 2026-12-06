@@ -1832,6 +1832,99 @@ async fn blocking_think_tags_are_exposed_and_persisted_as_reasoning() {
 }
 
 #[tokio::test]
+async fn blocking_opencode_reasoning_alias_survives_tool_call_continuation() {
+    let (upstream_port, bodies) = spawn_blocking_mock_upstream(vec![
+        json!({
+            "choices": [{"message": {
+                "role": "assistant",
+                "content": null,
+                "reasoning": "fixture reasoning content",
+                "tool_calls": [{"id": "call_read", "type": "function", "function": {
+                    "name": "read_first_line",
+                    "arguments": "{}"
+                }}]
+            }}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 4, "total_tokens": 13}
+        }),
+        json!({
+            "choices": [{"message": {"role": "assistant", "content": "# Changelog"}}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14}
+        }),
+    ])
+    .await;
+    let relay = Relay::spawn(&format!("http://127.0.0.1:{upstream_port}/v1"));
+    let client = reqwest::Client::new();
+    let tools = json!([{
+        "type": "function",
+        "name": "read_first_line",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+    }]);
+
+    let first: Value = client
+        .post(relay.url("/v1/responses"))
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "input": "Read the changelog title.",
+            "tools": tools,
+            "reasoning": {"effort": "high"},
+            "stream": false
+        }))
+        .send()
+        .await
+        .expect("first blocking request")
+        .error_for_status()
+        .expect("first blocking response status")
+        .json()
+        .await
+        .expect("first blocking response json");
+
+    let reasoning = first["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "reasoning")
+        .expect("OpenCode reasoning alias must be visible as a Responses reasoning item");
+    assert_eq!(
+        reasoning["content"],
+        json!([{"type": "reasoning_text", "text": "fixture reasoning content"}])
+    );
+    assert!(first["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["type"] == "function_call" && item["call_id"] == "call_read"));
+
+    client
+        .post(relay.url("/v1/responses"))
+        .json(&json!({
+            "model": "deepseek-v4.1-flash",
+            "previous_response_id": first["id"],
+            "input": [{"type": "function_call_output", "call_id": "call_read", "output": "# Changelog"}],
+            "tools": tools,
+            "reasoning": {"effort": "high"},
+            "stream": false
+        }))
+        .send()
+        .await
+        .expect("tool continuation request")
+        .error_for_status()
+        .expect("tool continuation response status");
+
+    let requests = bodies.lock().unwrap();
+    let messages = requests[1]["messages"]
+        .as_array()
+        .expect("continuation messages");
+    let assistant = messages
+        .iter()
+        .find(|message| message["role"] == "assistant" && message["tool_calls"].is_array())
+        .expect("replayed tool-call assistant message");
+    assert_eq!(
+        assistant["reasoning_content"],
+        "fixture reasoning content"
+    );
+}
+
+#[tokio::test]
 async fn issue_26_streaming_reasoning_alias_field_emits_reasoning_events() {
     // Some providers (OpenRouter/Together-style, newer GLM-5 deployments) stream
     // thinking under `delta.reasoning` rather than `delta.reasoning_content`.
