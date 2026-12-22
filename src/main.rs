@@ -6,6 +6,7 @@ mod session;
 mod shutdown;
 mod stream;
 mod think;
+mod thinking_presentation;
 mod timing;
 mod translate;
 mod types;
@@ -77,6 +78,15 @@ struct Args {
     /// Enable compatibility workarounds for the OpenCode Go Responses endpoint.
     #[arg(long, env = "CODEX_RELAY_OPENCODE_GO_COMPAT", default_value_t = false)]
     opencode_go_compat: bool,
+
+    /// Render provider-exposed raw thinking as live commentary in stock Codex.
+    #[arg(
+        long,
+        env = "CODEX_RELAY_THINKING_PRESENTATION",
+        value_enum,
+        default_value = "raw"
+    )]
+    thinking_presentation: ThinkingPresentationMode,
 
     /// Maximum inbound Responses request size in bytes.
     #[arg(
@@ -162,6 +172,12 @@ struct Args {
     record_corpus: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum ThinkingPresentationMode {
+    Raw,
+    Commentary,
+}
+
 #[derive(Clone)]
 struct AppState {
     sessions: SessionStore,
@@ -171,6 +187,7 @@ struct AppState {
     upstream_request: Arc<UpstreamRequestConfig>,
     corpus: Option<CorpusRecorder>,
     opencode_go_compat: bool,
+    thinking_presentation: ThinkingPresentationMode,
     opencode_sessions: opencode::SessionRegistry,
 }
 
@@ -184,6 +201,10 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    if args.opencode_go_compat && args.thinking_presentation == ThinkingPresentationMode::Commentary
+    {
+        bail!("--thinking-presentation commentary currently requires Chat Completions translation, not native Responses passthrough");
+    }
     if args.opencode_go_compat && args.record_corpus.is_some() {
         bail!("--record-corpus is not supported with native OpenCode Go Responses; disable recording or compatibility mode");
     }
@@ -265,6 +286,7 @@ async fn main() -> Result<()> {
         upstream_request: upstream_request.clone(),
         corpus,
         opencode_go_compat: args.opencode_go_compat,
+        thinking_presentation: args.thinking_presentation,
         opencode_sessions: opencode::SessionRegistry::new(args.max_sessions, session_ttl),
     };
     info!(
@@ -1176,6 +1198,7 @@ async fn handle_responses_inner(
             chat_req,
             upstream_request: state.upstream_request,
             response_id,
+            display_enabled: state.thinking_presentation == ThinkingPresentationMode::Commentary,
             sessions: state.sessions,
             request_messages,
             namespace_tools,

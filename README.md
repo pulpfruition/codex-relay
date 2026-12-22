@@ -142,6 +142,10 @@ interrupts a stalled drain and exits with status 1; unfinished requests can be
 interrupted. Signal listeners are registered before the server announces
 readiness, and registration failures exit with a nonzero status.
 
+## Live Thinking in stock Codex
+
+On the Chat Completions translation path, opt in with `--thinking-presentation commentary` (or `CODEX_RELAY_THINKING_PRESENTATION=commentary`). The default is `raw`, preserving native reasoning event handling unchanged. The commentary option streams provider-exposed reasoning as a separate Markdown Thinking view, retains the actual provider reasoning item, and removes only the paired, exact relay-generated view during full-history replay. It does not invent reasoning summaries or access hidden inference traces. The view is not an additional assistant message to the upstream model. Reasoning arriving after visible output starts is retained in the raw item rather than reopening the already completed view. Native Responses passthrough (`--opencode-go-compat`) explicitly rejects this presentation option until its distinct event path is implemented.
+
 ## Configuration
 
 | Variable | Default | Description |

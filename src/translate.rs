@@ -157,6 +157,10 @@ pub fn to_chat_request_with_upstream(
                 let item = &items[i];
                 let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
+                if crate::thinking_presentation::is_replayed_projection(item, items) {
+                    i += 1;
+                    continue;
+                }
                 if is_contentless_response_message(item) {
                     latest_contentless_fallback = Some(response_message_to_chat(item));
                     i += 1;

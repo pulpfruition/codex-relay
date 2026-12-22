@@ -37,6 +37,7 @@ pub struct StreamArgs {
     pub chat_req: ChatRequest,
     pub upstream_request: Arc<UpstreamRequestConfig>,
     pub response_id: String,
+    pub display_enabled: bool,
     pub sessions: SessionStore,
     /// The fully translated request messages (including replayed history).
     /// Used to save correct session history so turn-level reasoning can be
@@ -118,6 +119,7 @@ pub fn translate_stream(
         chat_req,
         upstream_request,
         response_id,
+        display_enabled,
         sessions,
         request_messages,
         namespace_tools,
@@ -200,6 +202,7 @@ pub fn translate_stream(
 
         let mut accumulated_text = String::new();
         let mut accumulated_reasoning = String::new();
+        let mut thinking_display = crate::thinking_presentation::ThinkingPresentation::new(&reasoning_item_id);
         // Withholds text that could be leaked DeepSeek DSML tool-call markup
         // and heals it into structured tool calls at end of stream.
         // Quirk `dsml_heal`, see quirks.rs.
@@ -337,6 +340,10 @@ pub fn translate_stream(
                                     if !rc.is_empty() {
                                         reasoning_chunks += 1;
                                         trace.mark(crate::timing::Phase::FirstReasoning);
+                                        if display_enabled {
+                                            accumulated_reasoning.push_str(rc);
+                                            for event in thinking_display.push(rc, &mut next_output_index) { yield Ok(event); }
+                                        } else {
                                         let output_index = match reasoning_output_index {
                                             Some(idx) => idx,
                                             None => {
@@ -368,12 +375,14 @@ pub fn translate_stream(
                                                 "content_index": 0,
                                                 "delta": rc
                                             }).to_string()));
+                                        }
                                     }
                                 }
 
                                 // Visible text after DSML and think healing.
                                 let content = think.text;
                                 if !content.is_empty() {
+                                    if display_enabled { for event in thinking_display.finish() { yield Ok(event); } }
                                     trace.mark(crate::timing::Phase::FirstText);
                                     let output_index = match message_output_index {
                                         Some(idx) => idx,
@@ -493,6 +502,10 @@ pub fn translate_stream(
             warn!("quirk think_tags fired: split leaked <think> markup out of streamed text");
         }
         if !think_tail.reasoning.is_empty() {
+            if display_enabled {
+                accumulated_reasoning.push_str(&think_tail.reasoning);
+                for event in thinking_display.push(&think_tail.reasoning, &mut next_output_index) { yield Ok(event); }
+            } else {
             let output_index = match reasoning_output_index {
                 Some(idx) => idx,
                 None => {
@@ -524,8 +537,10 @@ pub fn translate_stream(
                     "content_index": 0,
                     "delta": &think_tail.reasoning
                 }).to_string()));
+            }
         }
         if !think_tail.text.is_empty() {
+            if display_enabled { for event in thinking_display.finish() { yield Ok(event); } }
             let output_index = match message_output_index {
                 Some(idx) => idx,
                 None => {
@@ -592,6 +607,7 @@ pub fn translate_stream(
             return;
         }
 
+        if display_enabled { for event in thinking_display.finish() { yield Ok(event); } }
         if let Some(output_index) = reasoning_output_index {
             yield Ok(Event::default()
                 .event("response.output_item.done")
@@ -621,6 +637,20 @@ pub fn translate_stream(
                         "content": [{"type": "output_text", "text": &accumulated_text}]
                     }
                 }).to_string()));
+        }
+
+        if display_enabled && !accumulated_reasoning.is_empty() {
+            let output_index = next_output_index;
+            next_output_index += 1;
+            reasoning_output_index = Some(output_index);
+            yield Ok(Event::default().event("response.output_item.added").data(json!({
+                "type":"response.output_item.added","output_index":output_index,
+                "item":{"type":"reasoning","id":&reasoning_item_id,"summary":[],"content":[]}
+            }).to_string()));
+            yield Ok(Event::default().event("response.output_item.done").data(json!({
+                "type":"response.output_item.done","output_index":output_index,
+                "item":{"type":"reasoning","id":&reasoning_item_id,"summary":[],"content":[{"type":"reasoning_text","text":&accumulated_reasoning}]}
+            }).to_string()));
         }
 
         // Emit function_call items for each accumulated tool call
@@ -793,6 +823,7 @@ pub fn translate_stream(
 
             // Build output array for response.completed
             let mut indexed_output_items: Vec<(usize, Value)> = Vec::new();
+            if let Some(item) = thinking_display.completed_item() { indexed_output_items.push(item); }
             if let Some(output_index) = reasoning_output_index {
                 indexed_output_items.push((output_index, json!({
                     "type": "reasoning",
